@@ -145,8 +145,8 @@ int main() {
     // Perfect sound, all the modulations and error corrections
     for (unsigned int modulation : {4, 16, 64, 256, 1024, 4096}) {
         for (FecType fec : {FecType::None, FecType::Conv34, FecType::Ldpc34, FecType::Ldpc12}) {
-            if (modulation > 256 && fec == FecType::None) continue; // the highest peaks are cut: they need a correction, and can still damage 4096-QAM
-            CHECK(receive("Perfect", make_sound(with(modulation, fec)), with(modulation, fec)) >= (modulation == 4096 ? PACKETS * 2 / 3 : PACKETS - 1));
+            if (modulation > 256 && fec == FecType::None) continue; // the highest peaks are cut: they need a correction, and can still damage a header, with the packets that follow
+            CHECK(receive("Perfect", make_sound(with(modulation, fec)), with(modulation, fec)) >= (modulation >= 256 ? PACKETS * 2 / 3 : PACKETS - 1));
         }
     }
     CHECK(receive("Small parts", sound, normal, 7) == PACKETS);

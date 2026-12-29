@@ -99,7 +99,7 @@ struct App {
     OfdmSettings ofdm;         // of TX and RX
 
     // TX
-    CoderSettings settings{.fec = FecType::Ldpc34};
+    CoderSettings settings{.fec = FecType::Ldpc12}; // works in a room
     QAM tx_modulation{settings.qam_order};
     Transmitter transmitter{Waveform::Ofdm};
     int compression = 2;      // index in COMPRESSION_QUALITIES

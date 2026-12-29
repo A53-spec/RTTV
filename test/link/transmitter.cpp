@@ -9,7 +9,7 @@ static int failures = 0;
 
 int main() {
     // The time given for a packet is right for both waveforms, with any OFDM settings
-    for (const OfdmSettings& ofdm : {OfdmSettings{}, {1800, 127, 14, 256}, {600, 16, 4, 128}})
+    for (const OfdmSettings& ofdm : {OfdmSettings{}, {1800, 127, 14, 256}, {700, 16, 4, 128}})
     for (Waveform waveform : {Waveform::SingleCarrier, Waveform::Ofdm}) {
         for (unsigned int order : {4, 64, 4096}) {
             for (FecType fec : {FecType::None, FecType::Ldpc12}) {

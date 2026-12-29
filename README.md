@@ -63,7 +63,7 @@ To send an image or a video with sound:
 
 | Choice | Sound | Speed (LDPC 3/4) | Use it when |
 | --- | --- | --- | --- |
-| OFDM | 3 kHz wide, where you want | 2.8 (QPSK) to 12 kbit/s (4096-QAM) | You use a speaker and a microphone, or a radio |
+| OFDM | 3 kHz wide, where you want | 2.3 (QPSK) to 12 kbit/s (4096-QAM) | You use a speaker and a microphone, or a radio |
 | Single carrier | 2.5 to 17.5 kHz | 15 (QPSK) to 50 kbit/s (4096-QAM) | You use a cable |
 
 The OFDM settings are at the top of the window. TX and RX **must use the same values**, RX cannot
