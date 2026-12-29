@@ -1,6 +1,9 @@
 #include "image/image.hpp"
-#include "link/link.hpp"
+#include "link/packet_receiver.hpp"
+#include "signal/pulse_shaper.hpp"
 #include "signal/spectrum.hpp"
+#include "signal/upconverter.hpp"
+#include "ui/audio_panel.hpp"
 #include "ui/widgets.hpp"
 
 #include "imgui.h"
@@ -13,57 +16,118 @@
 #include <deque>
 #include <string>
 
-static const std::size_t FRAME_SIZE = 192;      // bytes, a multiple of 3 for 4096-QAM
+static const std::size_t FRAME_SIZE = PACKET_DATA_SIZE;
 static const std::size_t MAX_IMAGE_SIDE = 256;  // pixels, bigger images are made smaller
 static const std::size_t MAX_POINTS = 8000;     // points kept on each constellation
-static const std::size_t SPECTRUM_SIZE = 512;
+static const std::size_t SPECTRUM_SIZE = 2048;
+static const std::size_t PREVIEW_FRAMES = 16;   // shown by TX when nothing is sent
+static const double CARRIER = 10000;            // Hz, the sound goes from 2.5 to 17.5 kHz
+
+static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
 
 // What one side (TX or RX) shows
 struct Side {
     Image image;
     Texture texture;
     std::deque<std::complex<float>> points;
-    std::vector<float> spectrum;
+    std::vector<float> recent;   // last samples of the sound
+    std::vector<float> spectrum; // 0 to 24 kHz
 
-    void clear_signal() {
+    void clear_plots() {
         points.clear();
+        recent.clear();
         spectrum.clear();
     }
 
-    void add_signal(const IQ& symbols, const IQ& samples) {
+    void add_points(const IQ& symbols) {
         for (std::size_t i = 0; i < symbols.getsize(); i++) points.push_back(symbols.get_iq(i));
         while (points.size() > MAX_POINTS) points.pop_front();
+    }
+
+    void add_sound(const std::vector<float>& sound) {
+        recent.insert(recent.end(), sound.begin(), sound.end());
+        const std::size_t kept = std::max(SPECTRUM_SIZE, sound.size());
+        if (recent.size() > kept) recent.erase(recent.begin(), recent.end() - static_cast<std::ptrdiff_t>(kept));
+        if (recent.size() < SPECTRUM_SIZE) return;
+
+        IQ signal(recent.size());
+        for (std::size_t i = 0; i < recent.size(); i++) signal.set_i(i, recent[i]);
+        const std::vector<float> power = power_spectrum(signal, SPECTRUM_SIZE);
+
+        // Sound is a real signal: both halves are the same, keep 0 to 24 kHz.
+        // Scaled so that the loudest possible tone is at 0 dB
+        const std::size_t half = SPECTRUM_SIZE / 2;
+        const float scale = 6.0f / static_cast<float>(SPECTRUM_SIZE);
+        const bool first = spectrum.empty();
+        spectrum.resize(half);
 
         // Average with the previous ones, or the curve moves too much to be read
-        const std::vector<float> latest = power_spectrum(samples, SPECTRUM_SIZE);
-        if (spectrum.empty()) spectrum = latest;
-        for (std::size_t i = 0; i < spectrum.size(); i++) spectrum[i] = 0.9f * spectrum[i] + 0.1f * latest[i];
+        for (std::size_t i = 0; i < half; i++) {
+            const float value = scale * power[half + i];
+            spectrum[i] = first ? value : 0.8f * spectrum[i] + 0.2f * value;
+        }
     }
 };
 
 struct App {
-    LinkSettings settings;
-    Link link{settings};
+    AudioPanel audio;
     Side tx;
     Side rx;
-
-    Frames frames;            // the TX image
-    std::size_t position = 0; // next frame to send
-    bool sending = true;
-    bool repeat = true;
-    int speed = 8;            // frames sent per screen refresh
-
-    std::size_t total_bits = 0;
-    std::size_t total_errors = 0;
-
+    std::string error; // of the image file
     char path[1024] = "";
-    std::string error;
+
+    // TX
+    CoderSettings settings;
+    QAM tx_modulation{settings.qam_order};
+    PulseShaper pulse_shaper;
+    Upconverter upconverter{CARRIER / AudioDevice::SAMPLE_RATE};
+    Frames frames;            // the image
+    std::size_t position = 0; // next frame to send
+    bool sending = false;
+    bool repeat = true;
+
+    // RX. Everything comes from the microphone, nothing from TX
+    PacketReceiver receiver{CARRIER / AudioDevice::SAMPLE_RATE};
+    PacketHeader last_header;
+    QAM rx_modulation{4};
+    std::size_t packets = 0;
+    std::size_t damaged = 0;
+    float quality = 0;        // dB
+    double last_packet = 0;   // time, in seconds
+
+    App() {
+        set_image(test_image());
+        rx.image = Image(tx.image.width, tx.image.height); // black until something is received
+        clear_rx();
+    }
+
+    // Called at every refresh
+    void update() {
+        if (audio.is_playing_signal()) {
+            // The speaker gives the pace: send only what it needs
+            while (sending && audio.signal_missing() > 0) send_frame();
+
+            if (!sending) {
+                audio.add_signal(upconverter.finish());
+                if (audio.signal_finished()) audio.stop_signal();
+            }
+        } else {
+            sending = false; // the speaker was stopped or unplugged
+            upconverter.finish();
+        }
+
+        audio.update();
+        if (!audio.get_heard().empty()) receive();
+    }
+
+    // --- TX ---
 
     void set_image(const Image& image) {
         tx.image = image;
         tx.texture.update(tx.image);
         frames = image_to_frames(tx.image, FRAME_SIZE);
-        restart();
+        position = 0;
+        refresh_tx();
     }
 
     void open_file(const std::string& filename) {
@@ -74,54 +138,97 @@ struct App {
         if (image) set_image(*image);
     }
 
-    // Send the image again from the top, to an empty RX image
-    void restart() {
-        rx.image = Image(tx.image.width, tx.image.height);
-        rx.texture.update(rx.image);
-        position = 0;
-        sending = true;
-        clear_results();
+    // Show the signal of the new image or settings, even when nothing is sent
+    void refresh_tx() {
+        tx_modulation = QAM(settings.qam_order);
+        tx.clear_plots();
+        if (sending) return; // the next packets will be shown
+
+        Upconverter preview(CARRIER / AudioDevice::SAMPLE_RATE);
+        const std::size_t count = std::min(PREVIEW_FRAMES, frames.size());
+        for (std::size_t i = 0; i < count; i++) make_sound(i * frames.size() / count, preview); // from the whole image
     }
 
-    void clear_results() {
-        tx.clear_signal();
-        rx.clear_signal();
-        total_bits = 0;
-        total_errors = 0;
-    }
-
-    // The image continues with the new settings
-    void apply_settings() {
-        link = Link(settings);
-        clear_results();
-    }
-
-    // Send the next part of the image
-    void send() {
+    void start_sending() {
         if (position >= frames.size()) position = 0;
-        const std::size_t count = std::min(static_cast<std::size_t>(speed), frames.size() - position);
-        const auto first = frames.begin() + static_cast<std::ptrdiff_t>(position);
+        if (!audio.is_playing_signal()) audio.start_signal();
+        sending = audio.is_playing_signal();
+        tx.clear_plots();
+        if (!sending) refresh_tx();
+    }
 
-        const LinkResult result = link.run(Frames(first, first + static_cast<std::ptrdiff_t>(count)));
+    void send_frame() {
+        if (position >= frames.size()) position = 0;
+        audio.add_signal(make_sound(position, upconverter));
 
-        for (std::size_t i = 0; i < count; i++) write_frame(rx.image, position + i, result.decoded[i]);
-        rx.texture.update(rx.image);
-
-        tx.add_signal(result.tx_symbols, result.tx_samples);
-        rx.add_signal(result.rx_symbols, result.rx_samples);
-        total_bits += count * FRAME_SIZE * 8;
-        total_errors += result.bit_errors;
-
-        position += count;
+        position++;
         if (position >= frames.size() && !repeat) sending = false;
+    }
+
+    // Sound of one frame. It is also added to the TX plots
+    std::vector<float> make_sound(std::size_t index, Upconverter& converter) {
+        const PacketHeader header = {settings, static_cast<uint16_t>(tx.image.width), static_cast<uint16_t>(tx.image.height),
+                                     static_cast<uint16_t>(index), 0};
+        const IQ symbols = make_packet(header, frames[index]);
+        const std::vector<float> sound = converter.convert(pulse_shaper.shape(symbols), symbols.getsize() * PulseShaper::SAMPLES_PER_SYMBOL);
+
+        const std::size_t data_start = sync_symbols().size() + HEADER_SYMBOLS;
+        tx.add_points(symbols.slice(data_start, symbols.getsize() - data_start));
+        tx.add_sound(sound);
+        return sound;
+    }
+
+    // --- RX ---
+
+    void clear_rx() {
+        std::fill(rx.image.pixels.begin(), rx.image.pixels.end(), uint8_t{0});
+        rx.texture.update(rx.image);
+        rx.clear_plots();
+        packets = 0;
+        damaged = 0;
+    }
+
+    void set_listening(bool on) {
+        audio.set_listening(on);
+        if (on) {
+            receiver = PacketReceiver(CARRIER / AudioDevice::SAMPLE_RATE);
+            clear_rx();
+        }
+    }
+
+    // Decode the sound of the microphone
+    void receive() {
+        rx.add_sound(audio.get_heard());
+        const std::vector<ReceivedPacket> received = receiver.process(audio.get_heard());
+
+        for (const ReceivedPacket& packet : received) {
+            const PacketHeader& header = packet.header;
+            if (header.width == 0 || header.height == 0 || header.width > MAX_IMAGE_SIDE || header.height > MAX_IMAGE_SIDE) continue;
+
+            if (header.settings.qam_order != rx_modulation.get_order()) {
+                rx_modulation = QAM(header.settings.qam_order);
+                rx.points.clear();
+            }
+            if (rx.image.width != header.width || rx.image.height != header.height) rx.image = Image(header.width, header.height);
+
+            write_frame(rx.image, header.frame_index, packet.data);
+            rx.add_points(packet.symbols);
+            last_header = header;
+            quality = packet.quality;
+            last_packet = glfwGetTime();
+            packets++;
+            if (!packet.intact) damaged++;
+        }
+
+        if (!received.empty()) rx.texture.update(rx.image);
     }
 };
 
 static void show_tx_controls(App& app) {
     static const unsigned int orders[] = {4, 16, 64, 256, 1024, 4096};
     static const char* order_names[] = {"4-QAM (QPSK)", "16-QAM", "64-QAM", "256-QAM", "1024-QAM", "4096-QAM"};
-    static const char* interleaver_names[] = {"None", "Block", "Random"}; // same order as InterleaverType
 
+    // Image
     ImGui::SetNextItemWidth(-130);
     bool open = ImGui::InputTextWithHint("##path", "Image path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
@@ -138,27 +245,32 @@ static void show_tx_controls(App& app) {
         ImGui::PopStyleColor();
     }
 
+    // Signal
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
     int interleaver = static_cast<int>(app.settings.interleaver);
     bool changed = false;
 
     ImGui::PushItemWidth(150);
     changed |= ImGui::Combo("Modulation", &order, order_names, 6);
-    changed |= ImGui::Combo("Interleaver", &interleaver, interleaver_names, 3);
-    ImGui::SameLine();
+    changed |= ImGui::Combo("Interleaver", &interleaver, INTERLEAVER_NAMES, 3);
+    ImGui::SameLine(248);
     changed |= ImGui::Checkbox("Scrambler", &app.settings.scrambler);
-    ImGui::SliderInt("Speed", &app.speed, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
     ImGui::PopItemWidth();
 
     if (changed) {
         app.settings.qam_order = orders[order];
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
-        app.apply_settings();
+        app.refresh_tx();
     }
 
-    if (ImGui::Button(app.sending ? "Pause" : "Send", ImVec2(60, 0))) app.sending = !app.sending;
+    app.audio.show_speaker();
+
+    if (ImGui::Button(app.sending ? "Pause" : "Send", ImVec2(60, 0))) {
+        if (app.sending) app.sending = false; // the packets already prepared are still played
+        else app.start_sending();
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Restart")) app.restart();
+    if (ImGui::Button("Restart")) app.position = 0;
     ImGui::SameLine();
     ImGui::Checkbox("Repeat", &app.repeat);
     ImGui::SameLine();
@@ -166,14 +278,25 @@ static void show_tx_controls(App& app) {
 }
 
 static void show_rx_controls(App& app) {
-    ImGui::SetNextItemWidth(250);
-    if (ImGui::SliderFloat("SNR", &app.settings.snr_db, 0.0f, 50.0f, "%.1f dB", ImGuiSliderFlags_AlwaysClamp)) {
-        app.apply_settings();
-    }
+    app.audio.show_microphone();
 
-    ImGui::Text("Bits received: %zu", app.total_bits);
-    ImGui::Text("Wrong bits:    %zu", app.total_errors);
-    ImGui::Text("Error rate:    %.2e", static_cast<double>(app.total_errors) / static_cast<double>(std::max<std::size_t>(app.total_bits, 1)));
+    const bool listening = app.audio.is_listening();
+    if (ImGui::Button(listening ? "Stop" : "Listen", ImVec2(60, 0))) app.set_listening(!listening);
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) app.clear_rx();
+    ImGui::SameLine();
+
+    if (!listening) ImGui::TextDisabled("Not listening");
+    else if (app.packets > 0 && glfwGetTime() - app.last_packet < 1) ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Receiving");
+    else ImGui::Text("Waiting for a signal...");
+
+    if (app.packets == 0) return;
+    const CoderSettings& settings = app.last_header.settings;
+    ImGui::Text("Detected:         %u-QAM, interleaver: %s, scrambler: %s", settings.qam_order,
+                INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off");
+    ImGui::Text("Signal quality:   %.1f dB", app.quality);
+    ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
+                100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
 }
 
 // Image on top, constellation or spectrum below
@@ -186,7 +309,7 @@ static void show_side(const Side& side, const Modulation& modulation, bool ideal
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Spectrum")) {
-            draw_spectrum(side.spectrum);
+            draw_spectrum(side.spectrum, AudioDevice::SAMPLE_RATE / 2000.0f);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -195,14 +318,14 @@ static void show_side(const Side& side, const Modulation& modulation, bool ideal
 
 static void show_app(App& app) {
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
-    const float controls_height = 160;
+    const float controls_height = 165;
 
     ImGui::BeginChild("TX", ImVec2(half, 0), ImGuiChildFlags_Borders);
     ImGui::SeparatorText("TX");
     ImGui::BeginChild("Controls", ImVec2(0, controls_height));
     show_tx_controls(app);
     ImGui::EndChild();
-    show_side(app.tx, app.link.get_modulation(), false);
+    show_side(app.tx, app.tx_modulation, false);
     ImGui::EndChild();
 
     ImGui::SameLine();
@@ -212,7 +335,7 @@ static void show_app(App& app) {
     ImGui::BeginChild("Controls", ImVec2(0, controls_height));
     show_rx_controls(app);
     ImGui::EndChild();
-    show_side(app.rx, app.link.get_modulation(), true);
+    show_side(app.rx, app.rx_modulation, true);
     ImGui::EndChild();
 }
 
@@ -241,7 +364,6 @@ int main(int argc, char** argv) {
 
     { // The textures of the app must be deleted before the window
         App app;
-        app.set_image(test_image());
         if (argc > 1) app.open_file(argv[1]);
 
         glfwSetWindowUserPointer(window, &app);
@@ -249,7 +371,7 @@ int main(int argc, char** argv) {
 
         while (!glfwWindowShouldClose(window)) {
             glfwPollEvents();
-            if (app.sending) app.send();
+            app.update();
 
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplGlfw_NewFrame();

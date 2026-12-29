@@ -12,6 +12,7 @@ endif()
 
 find_package(glfw3 REQUIRED)
 find_package(OpenGL REQUIRED)
+find_package(Threads REQUIRED)
 
 include(FetchContent)
 FetchContent_Declare(imgui
@@ -22,7 +23,12 @@ FetchContent_Declare(imgui
 FetchContent_Declare(stb
     GIT_REPOSITORY https://github.com/nothings/stb.git
     GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7)
-FetchContent_MakeAvailable(imgui stb)
+# Microphone and speaker
+FetchContent_Declare(miniaudio
+    URL https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
+    URL_HASH SHA256=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
+    DOWNLOAD_NO_EXTRACT TRUE)
+FetchContent_MakeAvailable(imgui stb miniaudio)
 
 # ImGui
 add_library(imgui STATIC
@@ -39,8 +45,8 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS src/*.cpp)
 list(REMOVE_ITEM CORE_SOURCES ${PROJECT_SOURCE_DIR}/src/main.cpp)
 add_library(core STATIC ${CORE_SOURCES})
 target_include_directories(core PUBLIC inc)
-target_include_directories(core SYSTEM PRIVATE ${stb_SOURCE_DIR})
-target_link_libraries(core PUBLIC imgui)
+target_include_directories(core SYSTEM PRIVATE ${stb_SOURCE_DIR} ${miniaudio_SOURCE_DIR})
+target_link_libraries(core PUBLIC imgui Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(rttv src/main.cpp)
 target_link_libraries(rttv PRIVATE core)

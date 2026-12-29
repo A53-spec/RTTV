@@ -100,9 +100,9 @@ void draw_constellation(const std::deque<std::complex<float>>& points, const Mod
     draw->PopClipRect();
 }
 
-void draw_spectrum(const std::vector<float>& power) {
-    const float top = 10.0f; // dB
-    const float bottom = -70.0f;
+void draw_spectrum(const std::vector<float>& power, float max_khz) {
+    const float top = 0.0f; // dB
+    const float bottom = -100.0f;
 
     ImVec2 min = ImGui::GetCursorScreenPos();
     ImVec2 space = ImGui::GetContentRegionAvail();
@@ -113,25 +113,24 @@ void draw_spectrum(const std::vector<float>& power) {
     draw->AddRectFilled(min, max, BACKGROUND);
 
     auto y_of = [&](float db) { return min.y + (top - db) / (top - bottom) * (max.y - min.y); };
-    auto x_of = [&](float frequency) { return min.x + (frequency + 0.5f) * (max.x - min.x); };
+    auto x_of = [&](float position) { return min.x + position * (max.x - min.x); }; // 0 is left, 1 is right
 
     char text[32];
-    for (float db = 0; db > bottom; db -= 20) {
+    for (float db = -20; db > bottom; db -= 20) {
         draw->AddLine(ImVec2(min.x, y_of(db)), ImVec2(max.x, y_of(db)), GRID);
         std::snprintf(text, sizeof(text), "%.0f dB", db);
         draw->AddText(ImVec2(min.x + 4, y_of(db) + 2), LABEL, text);
     }
-    for (float frequency : {-0.25f, 0.0f, 0.25f}) {
-        draw->AddLine(ImVec2(x_of(frequency), min.y), ImVec2(x_of(frequency), max.y), GRID);
-        std::snprintf(text, sizeof(text), "%.2f", frequency);
-        draw->AddText(ImVec2(x_of(frequency) + 4, max.y - 16), LABEL, text);
+    for (float position : {0.25f, 0.5f, 0.75f}) {
+        draw->AddLine(ImVec2(x_of(position), min.y), ImVec2(x_of(position), max.y), GRID);
+        std::snprintf(text, sizeof(text), "%.0f kHz", position * max_khz);
+        draw->AddText(ImVec2(x_of(position) + 4, max.y - 16), LABEL, text);
     }
 
     std::vector<ImVec2> line;
     for (std::size_t i = 0; i < power.size(); i++) {
         float db = 10.0f * std::log10(std::max(power[i], 1e-12f));
-        float frequency = static_cast<float>(i) / static_cast<float>(power.size()) - 0.5f;
-        line.push_back(ImVec2(x_of(frequency), y_of(db)));
+        line.push_back(ImVec2(x_of(static_cast<float>(i) / static_cast<float>(power.size())), y_of(db)));
     }
     if (!line.empty()) draw->AddPolyline(line.data(), static_cast<int>(line.size()), BLUE, 0, 1.5f);
 

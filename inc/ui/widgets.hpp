@@ -26,5 +26,5 @@ class Texture {
 // Symbols in blue and ideal points in red, in the space left
 void draw_constellation(const std::deque<std::complex<float>>& points, const Modulation& modulation, bool ideal_on_top);
 
-// Power of each frequency in dB, in the space left
-void draw_spectrum(const std::vector<float>& power);
+// Spectrum of a sound in dB, from 0 to max_khz, in the space left
+void draw_spectrum(const std::vector<float>& power, float max_khz);

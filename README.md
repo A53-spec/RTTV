@@ -48,6 +48,17 @@ give it when you start the app:
 ./build/rttv photo.jpg
 ```
 
+To send an image with sound:
+
+1. RX: choose the microphone and press **Listen**, on the same computer or on another one.
+2. TX: choose the speaker and press **Send**.
+
+RX finds the modulation and the other settings by itself. Nothing is played or recorded before
+you press these buttons.
+
+Start with QPSK and a cable between the output and the input. Turn off the noise reduction and
+the echo cancellation of the microphone in the system settings: they damage the signal.
+
 ## Run the tests
 
 | What | Command |
