@@ -1,4 +1,4 @@
-#include "image/image.hpp"
+#include "image/image_codec.hpp"
 #include "link/packet_receiver.hpp"
 #include "signal/pulse_shaper.hpp"
 #include "signal/spectrum.hpp"
@@ -30,18 +30,23 @@ static const double CARRIER = 10000;            // Hz, the sound goes from 2.5 t
 static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
 static const char* FEC_NAMES[] = {"None", "Convolutional 3/4", "LDPC 3/4", "LDPC 1/2"}; // same order as FecType
 
+static const char* COMPRESSION_NAMES[] = {"None", "High quality", "Medium quality", "Low quality"};
+static const int COMPRESSION_QUALITIES[] = {0, 85, 50, 20}; // for compress_image(), 0 = not compressed
+
 // What one side (TX or RX) shows
 struct Side {
     Image image;
     Texture texture;
     std::deque<std::complex<float>> points;
-    std::vector<float> recent;   // last samples of the sound
+    std::vector<float> recent;   // samples of the sound not in the spectrum yet
     std::vector<float> spectrum; // 0 to 24 kHz
+    Waterfall waterfall;
 
     void clear_plots() {
         points.clear();
         recent.clear();
         spectrum.clear();
+        waterfall.clear();
     }
 
     void add_points(const IQ& symbols) {
@@ -51,26 +56,29 @@ struct Side {
 
     void add_sound(const std::vector<float>& sound) {
         recent.insert(recent.end(), sound.begin(), sound.end());
-        const std::size_t kept = std::max(SPECTRUM_SIZE, sound.size());
-        if (recent.size() > kept) recent.erase(recent.begin(), recent.end() - static_cast<std::ptrdiff_t>(kept));
-        if (recent.size() < SPECTRUM_SIZE) return;
 
-        IQ signal(recent.size());
-        for (std::size_t i = 0; i < recent.size(); i++) signal.set_i(i, recent[i]);
-        const std::vector<float> power = power_spectrum(signal, SPECTRUM_SIZE);
+        while (recent.size() >= SPECTRUM_SIZE) {
+            add_spectrum();
+            recent.erase(recent.begin(), recent.begin() + SPECTRUM_SIZE);
+        }
+    }
+
+    // From the first SPECTRUM_SIZE samples
+    void add_spectrum() {
+        IQ signal(SPECTRUM_SIZE);
+        for (std::size_t i = 0; i < SPECTRUM_SIZE; i++) signal.set_i(i, recent[i]);
+        std::vector<float> power = power_spectrum(signal, SPECTRUM_SIZE);
 
         // Sound is a real signal: both halves are the same, keep 0 to 24 kHz.
         // Scaled so that the loudest possible tone is at 0 dB
         const std::size_t half = SPECTRUM_SIZE / 2;
-        const float scale = 6.0f / static_cast<float>(SPECTRUM_SIZE);
-        const bool first = spectrum.empty();
-        spectrum.resize(half);
+        power.erase(power.begin(), power.begin() + half);
+        for (float& value : power) value *= 6.0f / static_cast<float>(SPECTRUM_SIZE);
+        waterfall.add_line(power);
 
         // Average with the previous ones, or the curve moves too much to be read
-        for (std::size_t i = 0; i < half; i++) {
-            const float value = scale * power[half + i];
-            spectrum[i] = first ? value : 0.8f * spectrum[i] + 0.2f * value;
-        }
+        if (spectrum.empty()) spectrum = power;
+        for (std::size_t i = 0; i < half; i++) spectrum[i] = 0.7f * spectrum[i] + 0.3f * power[i];
     }
 };
 
@@ -87,6 +95,7 @@ struct App {
     QAM tx_modulation{settings.qam_order};
     PulseShaper pulse_shaper;
     Upconverter upconverter{CARRIER / AudioDevice::SAMPLE_RATE};
+    int compression = 2;      // index in COMPRESSION_QUALITIES
     Frames frames;            // the image
     std::size_t position = 0; // next frame to send
     bool sending = false;
@@ -140,8 +149,21 @@ struct App {
 
     void set_image(const Image& image) {
         tx.image = image;
-        tx.texture.update(tx.image);
-        frames = image_to_frames(tx.image, FRAME_SIZE);
+        prepare_frames();
+    }
+
+    void prepare_frames() {
+        const int quality = COMPRESSION_QUALITIES[compression];
+        Image shown = tx.image;
+
+        if (quality == 0) {
+            frames = image_to_frames(tx.image, FRAME_SIZE);
+        } else {
+            frames = compress_image(tx.image, quality, FRAME_SIZE);
+            for (const Frame& frame : frames) decompress_frame(shown, frame); // what RX will see
+        }
+
+        tx.texture.update(shown);
         position = 0;
         refresh_tx();
     }
@@ -184,7 +206,7 @@ struct App {
     // Sound of one frame. It is also added to the TX plots
     std::vector<float> make_sound(std::size_t index, Upconverter& converter) {
         const PacketHeader header = {settings, static_cast<uint16_t>(tx.image.width), static_cast<uint16_t>(tx.image.height),
-                                     static_cast<uint16_t>(index), 0};
+                                     static_cast<uint16_t>(index), 0, COMPRESSION_QUALITIES[compression] != 0};
         const IQ symbols = make_packet(header, frames[index]);
         const std::vector<float> sound = converter.convert(pulse_shaper.shape(symbols), symbols.getsize() * PulseShaper::SAMPLES_PER_SYMBOL);
 
@@ -268,7 +290,9 @@ struct App {
             }
             if (rx.image.width != header.width || rx.image.height != header.height) rx.image = Image(header.width, header.height);
 
-            write_frame(rx.image, header.frame_index, packet.data);
+            // A few wrong bits change a few pixels, but everything in compressed data
+            if (!header.compressed) write_frame(rx.image, header.frame_index, packet.data);
+            else if (packet.intact) decompress_frame(rx.image, packet.data);
             rx.add_points(packet.symbols);
             last_header = header;
             quality = packet.quality;
@@ -309,6 +333,12 @@ static void show_tx_controls(App& app) {
         ImGui::PopStyleColor();
     }
 
+    ImGui::SetNextItemWidth(150);
+    if (ImGui::Combo("Compression", &app.compression, COMPRESSION_NAMES, 4)) app.prepare_frames();
+    ImGui::SameLine(248);
+    const double size = static_cast<double>(app.frames.size() * FRAME_SIZE);
+    ImGui::Text("%.1f kB, %.0f times smaller", size / 1000, std::max(1.0, static_cast<double>(app.tx.image.pixels.size()) / size));
+
     // Signal
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
     int interleaver = static_cast<int>(app.settings.interleaver);
@@ -342,7 +372,7 @@ static void show_tx_controls(App& app) {
     ImGui::Checkbox("Repeat", &app.repeat);
     ImGui::SameLine();
     char text[64];
-    std::snprintf(text, sizeof(text), "%.1f kbit/s, %.0f s per image", app.tx_speed(), app.packet_time * static_cast<double>(app.frames.size()));
+    std::snprintf(text, sizeof(text), "%.1f kbit/s, %.1f s per image", app.tx_speed(), app.packet_time * static_cast<double>(app.frames.size()));
     ImGui::ProgressBar(static_cast<float>(app.position) / static_cast<float>(app.frames.size()), ImVec2(-1, 0), text);
 }
 
@@ -365,8 +395,9 @@ static void show_rx_controls(App& app) {
 
     if (app.packets == 0) return;
     const CoderSettings& settings = app.last_header.settings;
-    ImGui::Text("Detected:         %u-QAM, interleaver: %s, scrambler: %s", settings.qam_order,
-                INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off");
+    ImGui::Text("Detected:         %u-QAM, interleaver: %s, scrambler: %s%s", settings.qam_order,
+                INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off",
+                app.last_header.compressed ? ", compressed" : "");
     ImGui::Text("Signal quality:   %.1f dB, speed: %.1f kbit/s", app.quality, app.rx_speed());
     ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
                 100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
@@ -377,8 +408,8 @@ static void show_rx_controls(App& app) {
     }
 }
 
-// Image on top, constellation or spectrum below
-static void show_side(const Side& side, const Modulation& modulation, bool ideal_on_top) {
+// Image on top, plots below
+static void show_side(Side& side, const Modulation& modulation, bool ideal_on_top) {
     side.texture.draw(ImGui::GetContentRegionAvail().y * 0.45f);
 
     if (ImGui::BeginTabBar("Plots")) {
@@ -390,13 +421,17 @@ static void show_side(const Side& side, const Modulation& modulation, bool ideal
             draw_spectrum(side.spectrum, AudioDevice::SAMPLE_RATE / 2000.0f);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Waterfall")) {
+            side.waterfall.draw(AudioDevice::SAMPLE_RATE / 2000.0f, static_cast<float>(SPECTRUM_SIZE) / AudioDevice::SAMPLE_RATE);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
 }
 
 static void show_app(App& app) {
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
-    const float controls_height = 188;
+    const float controls_height = 211;
 
     ImGui::BeginChild("TX", ImVec2(half, 0), ImGuiChildFlags_Borders);
     ImGui::SeparatorText("TX");

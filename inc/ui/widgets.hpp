@@ -17,10 +17,26 @@ class Texture {
 
         void update(const Image& image);
         void draw(float height) const; // as big as possible in the width left and this height
+        void draw_stretched() const;   // in all the space left
     private:
         unsigned int id = 0;
         float width = 0;
         float height = 0;
+};
+
+/**
+ * @class Waterfall
+ * @brief Spectrums over time: one line each, the newest on top. Louder sounds are brighter.
+ */
+class Waterfall {
+    public:
+        void add_line(const std::vector<float>& power);
+        void clear();
+        void draw(float max_khz, float line_time); // line_time: seconds between two lines
+    private:
+        Image image{512, 256};
+        Texture texture;
+        bool changed = true;
 };
 
 // Symbols in blue and ideal points in red, in the space left

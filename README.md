@@ -53,6 +53,10 @@ To send an image with sound:
 1. RX: choose the microphone and press **Listen**, on the same computer or on another one.
 2. TX: choose the speaker and press **Send**.
 
+**Compression** makes the image much faster to send. Each packet can be decoded alone, so a lost
+packet is only a small hole, filled the next time the image is sent with **Repeat**. Choose
+**None** to receive exactly the same pixels.
+
 **Error correction** repairs the bits damaged by the noise, but sends fewer bits of the image:
 
 | Choice | Use it when |

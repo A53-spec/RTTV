@@ -50,7 +50,7 @@ Frame write_header(const PacketHeader& header) {
 
     bytes[0] = static_cast<uint8_t>(std::countr_zero(header.settings.qam_order)); // bits per symbol
     bytes[1] = static_cast<uint8_t>(static_cast<int>(header.settings.interleaver) | (header.settings.scrambler ? 4 : 0)
-                                    | static_cast<int>(header.settings.fec) << 3);
+                                    | static_cast<int>(header.settings.fec) << 3 | (header.compressed ? 32 : 0));
     put16(bytes, 2, header.width);
     put16(bytes, 4, header.height);
     put16(bytes, 6, header.frame_index);
@@ -65,15 +65,16 @@ std::optional<PacketHeader> read_header(const Frame& bytes) {
 
     const unsigned int bits = bytes[0];
     const unsigned int interleaver = bytes[1] & 3;
-    if (bits < 2 || bits > 12 || bits % 2 != 0 || interleaver > 2 || bytes[1] > 31) return {};
+    if (bits < 2 || bits > 12 || bits % 2 != 0 || interleaver > 2 || bytes[1] > 63) return {};
 
     PacketHeader header;
     header.settings = {1u << bits, static_cast<InterleaverType>(interleaver), (bytes[1] & 4) != 0,
-                       static_cast<FecType>(bytes[1] >> 3)};
+                       static_cast<FecType>(bytes[1] >> 3 & 3)};
     header.width = get16(bytes, 2);
     header.height = get16(bytes, 4);
     header.frame_index = get16(bytes, 6);
     header.data_crc = get16(bytes, 8);
+    header.compressed = (bytes[1] & 32) != 0;
     return header;
 }
 

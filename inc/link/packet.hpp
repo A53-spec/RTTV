@@ -25,6 +25,7 @@ struct PacketHeader {
     uint16_t height = 0;
     uint16_t frame_index = 0; // place of the data in the image
     uint16_t data_crc = 0;
+    bool compressed = false;  // the data comes from compress_image()
 };
 
 const std::vector<std::complex<float>>& sync_symbols();

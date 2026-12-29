@@ -50,6 +50,71 @@ void Texture::draw(float max_height) const {
     ImGui::Dummy(ImVec2(std::max(max_width, 1.0f), std::max(max_height, 1.0f)));
 }
 
+void Texture::draw_stretched() const {
+    const ImVec2 space = ImGui::GetContentRegionAvail();
+    if (id != 0) ImGui::Image(static_cast<ImTextureID>(id), ImVec2(std::max(space.x, 1.0f), std::max(space.y, 1.0f)));
+}
+
+// --- Waterfall ---
+
+// From black (-100 dB) to blue, green, yellow and white (-20 dB)
+static void write_color(float power, uint8_t* pixel) {
+    static const float colors[5][3] = {{0, 0, 0}, {20, 40, 160}, {0, 180, 160}, {255, 220, 40}, {255, 255, 255}};
+    const float db = 10.0f * std::log10(std::max(power, 1e-12f));
+    const float position = std::clamp((db + 100) / 80, 0.0f, 0.999f) * 4;
+    const int color = static_cast<int>(position);
+
+    for (int i = 0; i < 3; i++) {
+        pixel[i] = static_cast<uint8_t>(std::lerp(colors[color][i], colors[color + 1][i], position - static_cast<float>(color)));
+    }
+}
+
+void Waterfall::add_line(const std::vector<float>& power) {
+    if (power.empty()) return;
+
+    // Move everything one line down
+    std::copy_backward(image.pixels.begin(), image.pixels.end() - static_cast<std::ptrdiff_t>(image.width * 3), image.pixels.end());
+
+    // Several frequencies can share a pixel: keep the loudest
+    for (std::size_t x = 0; x < image.width; x++) {
+        const std::size_t start = x * power.size() / image.width;
+        const std::size_t end = std::max((x + 1) * power.size() / image.width, start + 1);
+        const auto first = power.begin();
+        write_color(*std::max_element(first + static_cast<std::ptrdiff_t>(start), first + static_cast<std::ptrdiff_t>(end)), &image.pixels[x * 3]);
+    }
+    changed = true;
+}
+
+void Waterfall::clear() {
+    std::fill(image.pixels.begin(), image.pixels.end(), uint8_t{0});
+    changed = true;
+}
+
+void Waterfall::draw(float max_khz, float line_time) {
+    if (changed) texture.update(image);
+    changed = false;
+
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 space = ImGui::GetContentRegionAvail();
+    texture.draw_stretched();
+
+    // Dark behind the text, to read it on bright colors
+    auto draw_label = [](float x, float y, const char* label) {
+        const ImVec2 size = ImGui::CalcTextSize(label);
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x - 2, y), ImVec2(x + size.x + 2, y + size.y), BACKGROUND);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(x, y), LABEL, label);
+    };
+
+    char text[32];
+    for (float position : {0.25f, 0.5f, 0.75f}) {
+        std::snprintf(text, sizeof(text), "%.0f kHz", position * max_khz);
+        draw_label(min.x + position * space.x + 4, min.y + space.y - 16, text);
+    }
+    draw_label(min.x + 4, min.y + 2, "now");
+    std::snprintf(text, sizeof(text), "-%.0f s", line_time * static_cast<float>(image.height));
+    draw_label(min.x + 4, min.y + space.y - 16, text);
+}
+
 // --- Plots ---
 
 void draw_constellation(const std::deque<std::complex<float>>& points, const Modulation& modulation, bool ideal_on_top) {

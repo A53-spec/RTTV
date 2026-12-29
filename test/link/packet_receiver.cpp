@@ -92,12 +92,13 @@ int main() {
     // Known checksum, and the header
     const Frame digits(std::vector<uint8_t>{'1', '2', '3', '4', '5', '6', '7', '8', '9'});
     CHECK(crc16(digits.data(), 9) == 0x29B1);
-    const PacketHeader header = {{4096, InterleaverType::Random, false, FecType::Ldpc12}, 640, 480, 12345, 0xABCD};
+    const PacketHeader header = {{4096, InterleaverType::Random, false, FecType::Ldpc12}, 640, 480, 12345, 0xABCD, true};
     Frame bytes = write_header(header);
     const auto copy = read_header(bytes);
     CHECK(copy && copy->settings.qam_order == 4096 && copy->settings.interleaver == InterleaverType::Random && !copy->settings.scrambler
           && copy->settings.fec == FecType::Ldpc12);
-    CHECK(copy && copy->width == 640 && copy->height == 480 && copy->frame_index == 12345 && copy->data_crc == 0xABCD);
+    CHECK(copy && copy->width == 640 && copy->height == 480 && copy->frame_index == 12345 && copy->data_crc == 0xABCD && copy->compressed);
+    CHECK(!read_header(write_header({}))->compressed);
     bytes.setbit(5, 3, !bytes.getbit(5, 3));
     CHECK(!read_header(bytes));
     CHECK(!read_header(Frame(3)));
