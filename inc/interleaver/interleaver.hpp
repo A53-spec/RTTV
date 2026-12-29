@@ -16,5 +16,8 @@ class Interleaver {
     
         virtual Frames interleave(const Frames& input) = 0;
         virtual Frames deinterleave(const Frames& input) = 0;
+
+        // For each byte sent, its index in the original frame
+        virtual std::vector<std::size_t> get_indices(std::size_t frame_size) const = 0;
     private:
 };

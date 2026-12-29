@@ -49,7 +49,8 @@ Frame write_header(const PacketHeader& header) {
     Frame bytes(HEADER_SIZE);
 
     bytes[0] = static_cast<uint8_t>(std::countr_zero(header.settings.qam_order)); // bits per symbol
-    bytes[1] = static_cast<uint8_t>(static_cast<int>(header.settings.interleaver) | (header.settings.scrambler ? 4 : 0));
+    bytes[1] = static_cast<uint8_t>(static_cast<int>(header.settings.interleaver) | (header.settings.scrambler ? 4 : 0)
+                                    | static_cast<int>(header.settings.fec) << 3);
     put16(bytes, 2, header.width);
     put16(bytes, 4, header.height);
     put16(bytes, 6, header.frame_index);
@@ -64,15 +65,20 @@ std::optional<PacketHeader> read_header(const Frame& bytes) {
 
     const unsigned int bits = bytes[0];
     const unsigned int interleaver = bytes[1] & 3;
-    if (bits < 2 || bits > 12 || bits % 2 != 0 || interleaver > 2 || bytes[1] > 7) return {};
+    if (bits < 2 || bits > 12 || bits % 2 != 0 || interleaver > 2 || bytes[1] > 31) return {};
 
     PacketHeader header;
-    header.settings = {1u << bits, static_cast<InterleaverType>(interleaver), (bytes[1] & 4) != 0};
+    header.settings = {1u << bits, static_cast<InterleaverType>(interleaver), (bytes[1] & 4) != 0,
+                       static_cast<FecType>(bytes[1] >> 3)};
     header.width = get16(bytes, 2);
     header.height = get16(bytes, 4);
     header.frame_index = get16(bytes, 6);
     header.data_crc = get16(bytes, 8);
     return header;
+}
+
+std::optional<PacketHeader> decode_header(const IQ& symbols) {
+    return read_header(get_fec(FecType::Conv34)->decode(QAM(4).soft_demodulate(symbols)));
 }
 
 /**
@@ -85,7 +91,7 @@ IQ make_packet(PacketHeader header, const Frame& data) {
     header.data_crc = crc16(data.data(), data.getsize());
 
     IQ packet(sync_symbols());
-    packet.append(QAM(4).modulate({write_header(header)}));
+    packet.append(QAM(4).modulate({get_fec(FecType::Conv34)->encode(write_header(header))}));
     packet.append(FrameCoder(header.settings).encode({data}));
     return packet;
 }

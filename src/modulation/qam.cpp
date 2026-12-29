@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -110,6 +111,51 @@ Frames QAM::demodulate(const IQ& signal, std::size_t frame_size) {
 	}
 
 	return frames;
+}
+
+/**
+* @brief Soft bits of one axis, the first bit sent first.
+*
+* For each bit: distance to the closest level where it is 1, minus distance to the
+* closest level where it is 0 (squared, for a grid with a spacing of 2).
+*/
+void QAM::soft_axis(float value, float* soft_bits) const {
+	const unsigned int num_bits = k / 2;
+	const float position = value / scale + static_cast<float>(root - 1);
+	float closest[2][16];
+	std::fill(&closest[0][0], &closest[0][0] + 32, std::numeric_limits<float>::max());
+
+	for (unsigned int level = 0; level < root; level++) {
+		const unsigned int gray = level ^ (level >> 1);
+		const float difference = position - 2.0f * static_cast<float>(level);
+		const float distance = difference * difference;
+
+		for (unsigned int i = 0; i < num_bits; i++) {
+			float& best = closest[(gray >> (num_bits - 1 - i)) & 1][i];
+			best = std::min(best, distance);
+		}
+	}
+
+	for (unsigned int i = 0; i < num_bits; i++) soft_bits[i] = closest[1][i] - closest[0][i];
+}
+
+/**
+* @brief Demodulate an IQ signal into soft bits, for the error correction.
+* @return 8 values for each whole byte received, in the order of Frame::getbit().
+*/
+std::vector<float> QAM::soft_demodulate(const IQ& signal) const {
+	std::vector<float> sent(signal.getsize() * k); // in the order of the symbols
+
+	for (std::size_t i = 0; i < signal.getsize(); i++) {
+		const std::complex<float> iq = signal.get_iq(i);
+		soft_axis(iq.imag(), &sent[i * k]);
+		soft_axis(iq.real(), &sent[i * k + k / 2]);
+	}
+
+	// The left bit of each byte is sent first, but it is bit 7 of the frame
+	std::vector<float> result(sent.size() / 8 * 8);
+	for (std::size_t i = 0; i < result.size(); i++) result[i / 8 * 8 + 7 - i % 8] = sent[i];
+	return result;
 }
 
 /**

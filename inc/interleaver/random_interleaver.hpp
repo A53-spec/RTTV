@@ -14,6 +14,8 @@ class RandomInterleaver : public Interleaver {
 
         Frames interleave(const Frames& input) override;
         Frames deinterleave(const Frames& input) override;
+
+        std::vector<std::size_t> get_indices(std::size_t frame_size) const override { return compute_indices(frame_size); }
     private:
         static std::vector<std::size_t> compute_indices(std::size_t frame_size);
         static void debug_print_indices(std::size_t frame_size);

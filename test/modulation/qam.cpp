@@ -74,6 +74,26 @@ static void test_constellation(unsigned int order, unsigned int bits, std::size_
         CHECK(qam.demodulate(noisy, data[0].getsize()) == data);
     }
 
+    // The soft bits have the right sign, and are smaller close to the limit between two points
+    const std::vector<float> soft = qam.soft_demodulate(points);
+    CHECK(soft.size() == order * bits);
+    bool signs = true;
+    for (std::size_t i = 0; i < soft.size(); i++) signs &= (soft[i] < 0) == data[0].getbit(i / 8, i % 8) && soft[i] != 0;
+    CHECK(signs);
+    IQ unsure(points);
+    for (std::size_t i = 0; i < unsure.getsize(); i++) unsure.set_iq(i, points.get_iq(i) + Point(0.9f, 0.9f) * half);
+    const std::vector<float> less_sure = qam.soft_demodulate(unsure);
+    float smallest = 100;
+    float smallest_unsure = 100;
+    for (std::size_t i = 0; i < soft.size(); i++) {
+        signs &= (less_sure[i] < 0) == (soft[i] < 0);
+        smallest = std::min(smallest, std::abs(soft[i]));
+        smallest_unsure = std::min(smallest_unsure, std::abs(less_sure[i]));
+    }
+    CHECK(signs);
+    CHECK(std::abs(smallest - 4) < 0.1f);
+    CHECK(std::abs(smallest_unsure - 0.4f) < 0.1f);
+
     // Every size comes back, even when the last symbol needs padding
     for (std::size_t size = size_step; size <= 50 * size_step; size += size_step) {
         Frame frame(size);
@@ -115,6 +135,7 @@ int main() {
     CHECK(qpsk.demodulate(signal, 100) == Frames{Frame(Bytes{1, 2, 3, 4, 5})});
 
     // Nothing to send
+    CHECK(qpsk.soft_demodulate(IQ()).empty());
     CHECK(qpsk.modulate({}).getsize() == 0);
     CHECK(qpsk.demodulate(IQ(), 2).empty());
 

@@ -3,6 +3,7 @@
 #include "signal/pulse_shaper.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <numbers>
 
@@ -16,6 +17,14 @@ static const std::size_t PEAK_WINDOW = 32; // samples checked after the threshol
 static const std::size_t EQUALIZER_SIZE = 32;
 static const std::size_t EQUALIZER_STEP = STEP / 2;
 static const std::size_t MARGIN = EQUALIZER_SIZE / 2 * EQUALIZER_STEP;
+
+// Part of the bits that are different in two signals, from 0 to 1
+static float compare_bits(const IQ& a, const IQ& b, QAM qam) {
+    const Frame difference = qam.demodulate(a, a.getsize() * 2)[0] ^ qam.demodulate(b, b.getsize() * 2)[0];
+    int count = 0;
+    for (std::size_t i = 0; i < difference.getsize(); i++) count += std::popcount(difference[i]);
+    return static_cast<float>(count) / static_cast<float>(difference.getsize() * 8);
+}
 
 PacketReceiver::PacketReceiver(double carrier_frequency) : carrier(carrier_frequency) {
     // One pulse alone is the filter itself
@@ -149,9 +158,10 @@ std::vector<ReceivedPacket> PacketReceiver::process(const std::vector<float>& so
             for (std::size_t i = 0; i < count; i++) {
                 const std::complex<float> symbol = equalize(equalizer, position + i * STEP) * std::polar(1.0f, -angle);
                 const std::complex<float> ideal = modulation.nearest(symbol);
+                // Slow enough to not follow the noise when many decisions are wrong
                 const float turn = std::clamp((symbol * std::conj(ideal)).imag(), -0.3f, 0.3f);
-                speed += 0.001f * turn;
-                angle += speed + 0.05f * turn;
+                speed += 0.0004f * turn;
+                angle += speed + 0.03f * turn;
 
                 symbols.set_iq(i, symbol);
                 error += std::norm(symbol - ideal) / static_cast<float>(count);
@@ -159,18 +169,17 @@ std::vector<ReceivedPacket> PacketReceiver::process(const std::vector<float>& so
             return symbols;
         };
 
-        QAM header_qam(4);
+        const QAM header_qam(4);
         float error = 0;
         const IQ header_symbols = read_symbols(start + header_start, HEADER_SYMBOLS, header_qam, error);
-        const auto header = read_header(header_qam.demodulate(header_symbols, HEADER_SIZE)[0]);
+        const auto header = decode_header(header_symbols);
         if (!header) {
             search = start + PEAK_WINDOW; // false alarm, or damaged
             continue;
         }
 
         FrameCoder coder(header->settings);
-        const std::size_t bits = static_cast<std::size_t>(std::lround(std::log2(header->settings.qam_order)));
-        const std::size_t data_symbols = (PACKET_DATA_SIZE * 8 + bits - 1) / bits;
+        const std::size_t data_symbols = coder.count_symbols(PACKET_DATA_SIZE);
         const std::size_t end = start + data_start + data_symbols * STEP;
         if (end + MARGIN > samples.size()) break; // wait for the rest
 
@@ -179,6 +188,10 @@ std::vector<ReceivedPacket> PacketReceiver::process(const std::vector<float>& so
         packet.symbols = read_symbols(start + data_start, data_symbols, coder.get_modulation(), error);
         packet.data = coder.decode(packet.symbols, 1, PACKET_DATA_SIZE)[0];
         packet.intact = crc16(packet.data.data(), PACKET_DATA_SIZE) == header->data_crc;
+        if (packet.intact && header->settings.fec != FecType::None) {
+            // Send the right data again, to see which bits were wrong
+            packet.repaired = compare_bits(packet.symbols, coder.encode({packet.data}), QAM(header->settings.qam_order));
+        }
         packet.quality = -10.0f * std::log10(std::max(error, 1e-9f));
         packets.push_back(std::move(packet));
 

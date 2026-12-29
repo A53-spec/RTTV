@@ -10,6 +10,7 @@ struct ReceivedPacket {
     Frame data;
     bool intact = false; // the checksum of the data is right
     IQ symbols;          // data symbols, after the corrections
+    float repaired = 0;  // part of the bits repaired by the error correction, from 0 to 1. Only known when intact
     float quality = 0;   // signal power / error power of the symbols, in dB
 };
 

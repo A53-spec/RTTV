@@ -72,13 +72,14 @@ static int receive(const std::vector<float>& sound, CoderSettings settings, std:
             const bool same = header.frame_index < PACKETS && packet.data == data[header.frame_index];
             CHECK(packet.intact == same);
             CHECK(header.settings.qam_order == settings.qam_order && header.settings.interleaver == settings.interleaver);
+            CHECK(header.settings.fec == settings.fec);
             CHECK(header.settings.scrambler == settings.scrambler && header.width == 256 && header.height == 192);
             right += same;
             worst = std::min(worst, packet.quality);
         }
     }
 
-    std::printf("%u-QAM: %d of %d, quality %.1f dB\n", settings.qam_order, right, PACKETS, worst);
+    std::printf("%u-QAM, FEC %d: %d of %d, quality %.1f dB\n", settings.qam_order, static_cast<int>(settings.fec), right, PACKETS, worst);
     return right;
 }
 
@@ -91,10 +92,11 @@ int main() {
     // Known checksum, and the header
     const Frame digits(std::vector<uint8_t>{'1', '2', '3', '4', '5', '6', '7', '8', '9'});
     CHECK(crc16(digits.data(), 9) == 0x29B1);
-    const PacketHeader header = {{4096, InterleaverType::Random, false}, 640, 480, 12345, 0xABCD};
+    const PacketHeader header = {{4096, InterleaverType::Random, false, FecType::Ldpc12}, 640, 480, 12345, 0xABCD};
     Frame bytes = write_header(header);
     const auto copy = read_header(bytes);
-    CHECK(copy && copy->settings.qam_order == 4096 && copy->settings.interleaver == InterleaverType::Random && !copy->settings.scrambler);
+    CHECK(copy && copy->settings.qam_order == 4096 && copy->settings.interleaver == InterleaverType::Random && !copy->settings.scrambler
+          && copy->settings.fec == FecType::Ldpc12);
     CHECK(copy && copy->width == 640 && copy->height == 480 && copy->frame_index == 12345 && copy->data_crc == 0xABCD);
     bytes.setbit(5, 3, !bytes.getbit(5, 3));
     CHECK(!read_header(bytes));
@@ -121,6 +123,34 @@ int main() {
     std::vector<float> noisy = sound;
     add_noise(noisy, 0.02f);
     CHECK(receive(noisy, plain) == PACKETS);
+
+    // More noise: every error correction repairs what is lost without it
+    const FecType codes[] = {FecType::Conv34, FecType::Ldpc34, FecType::Ldpc12};
+    auto receive_noisy = [](unsigned int order, FecType fec, float noise) {
+        const CoderSettings settings = {order, InterleaverType::Random, true, fec};
+        std::vector<float> result = make_sound(settings);
+        add_noise(result, noise);
+        return receive(result, settings);
+    };
+    CHECK(receive_noisy(16, FecType::None, 0.05f) < PACKETS / 2);
+    for (FecType fec : codes) CHECK(receive_noisy(16, fec, 0.05f) == PACKETS);
+    CHECK(receive_noisy(16, FecType::Ldpc34, 0.09f) < PACKETS / 2);
+    CHECK(receive_noisy(16, FecType::Ldpc12, 0.075f) >= PACKETS - 1);
+
+    // All the modulations with error correction, and two sound cards with different speeds
+    for (unsigned int order : {4, 64, 256, 1024, 4096}) {
+        for (FecType fec : codes) CHECK(receive_noisy(order, fec, 0) == PACKETS);
+    }
+    const CoderSettings fast = {4096, InterleaverType::Random, true, FecType::Ldpc34};
+    for (double speed : {1.00005, 0.99995}) CHECK(receive(change_speed(make_sound(fast), speed), fast) == PACKETS);
+
+    // Repaired bits: none in a perfect sound, some with noise
+    std::vector<float> repairable = make_sound({16, InterleaverType::Random, true, FecType::Ldpc34});
+    for (const ReceivedPacket& packet : PacketReceiver(CARRIER).process(repairable)) CHECK(packet.intact && packet.repaired == 0);
+    add_noise(repairable, 0.05f);
+    for (const ReceivedPacket& packet : PacketReceiver(CARRIER).process(repairable)) {
+        CHECK(packet.intact && packet.repaired > 0.001f && packet.repaired < 0.1f);
+    }
 
     // Echoes: a strong one after 0.1 ms, and a weaker one after 0.4 ms
     std::vector<float> echo = sound;

@@ -53,6 +53,15 @@ To send an image with sound:
 1. RX: choose the microphone and press **Listen**, on the same computer or on another one.
 2. TX: choose the speaker and press **Send**.
 
+**Error correction** repairs the bits damaged by the noise, but sends fewer bits of the image:
+
+| Choice | Use it when |
+| --- | --- |
+| None | The signal is very clean (cable) |
+| Convolutional 3/4 | Same speed as LDPC 3/4, repairs a bit less |
+| LDPC 3/4 | Most of the time |
+| LDPC 1/2 | There is a lot of noise. Slower |
+
 RX finds the modulation and the other settings by itself. **Save** writes the received image as
 a PNG file. Nothing is played or recorded before
 you press these buttons.

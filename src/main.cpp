@@ -28,6 +28,7 @@ static const double RATE_TIME = 3;              // seconds used to measure the s
 static const double CARRIER = 10000;            // Hz, the sound goes from 2.5 to 17.5 kHz
 
 static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
+static const char* FEC_NAMES[] = {"None", "Convolutional 3/4", "LDPC 3/4", "LDPC 1/2"}; // same order as FecType
 
 // What one side (TX or RX) shows
 struct Side {
@@ -82,7 +83,7 @@ struct App {
     char path[1024] = "";
 
     // TX
-    CoderSettings settings;
+    CoderSettings settings{.fec = FecType::Ldpc34};
     QAM tx_modulation{settings.qam_order};
     PulseShaper pulse_shaper;
     Upconverter upconverter{CARRIER / AudioDevice::SAMPLE_RATE};
@@ -99,12 +100,15 @@ struct App {
     std::size_t packets = 0;
     std::size_t damaged = 0;
     float quality = 0;        // dB
+    float repaired = 0;       // part of the bits, in the last intact packet
     double last_packet = 0;   // time, in seconds
     std::deque<double> intact_times; // of the last intact packets
     std::string save_message;
     bool save_failed = false;
 
     App() {
+        get_fec(FecType::Ldpc34); // build them now, not in the middle of an image
+        get_fec(FecType::Ldpc12);
         set_image(test_image());
         rx.image = Image(tx.image.width, tx.image.height); // black until something is received
         clear_rx();
@@ -202,6 +206,7 @@ struct App {
         rx.clear_plots();
         packets = 0;
         damaged = 0;
+        repaired = 0;
         intact_times.clear();
         save_message.clear();
     }
@@ -269,8 +274,12 @@ struct App {
             quality = packet.quality;
             last_packet = glfwGetTime();
             packets++;
-            if (packet.intact) intact_times.push_back(last_packet);
-            else damaged++;
+            if (packet.intact) {
+                intact_times.push_back(last_packet);
+                repaired = packet.repaired;
+            } else {
+                damaged++;
+            }
         }
 
         while (!intact_times.empty() && glfwGetTime() - intact_times.front() > RATE_TIME) intact_times.pop_front();
@@ -303,10 +312,12 @@ static void show_tx_controls(App& app) {
     // Signal
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
     int interleaver = static_cast<int>(app.settings.interleaver);
+    int fec = static_cast<int>(app.settings.fec);
     bool changed = false;
 
     ImGui::PushItemWidth(150);
     changed |= ImGui::Combo("Modulation", &order, order_names, 6);
+    changed |= ImGui::Combo("Error correction", &fec, FEC_NAMES, 4);
     changed |= ImGui::Combo("Interleaver", &interleaver, INTERLEAVER_NAMES, 3);
     ImGui::SameLine(248);
     changed |= ImGui::Checkbox("Scrambler", &app.settings.scrambler);
@@ -314,6 +325,7 @@ static void show_tx_controls(App& app) {
 
     if (changed) {
         app.settings.qam_order = orders[order];
+        app.settings.fec = static_cast<FecType>(fec);
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
         app.refresh_tx();
     }
@@ -358,6 +370,8 @@ static void show_rx_controls(App& app) {
     ImGui::Text("Signal quality:   %.1f dB, speed: %.1f kbit/s", app.quality, app.rx_speed());
     ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
                 100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
+    if (settings.fec == FecType::None) ImGui::Text("Error correction: None");
+    else ImGui::Text("Error correction: %s, %.2f %% of the bits repaired", FEC_NAMES[static_cast<int>(settings.fec)], 100 * app.repaired);
     if (!app.save_message.empty()) {
         ImGui::TextColored(app.save_failed ? ImVec4(1, 0.4f, 0.4f, 1) : ImVec4(0.4f, 1, 0.4f, 1), "%s", app.save_message.c_str());
     }
@@ -382,7 +396,7 @@ static void show_side(const Side& side, const Modulation& modulation, bool ideal
 
 static void show_app(App& app) {
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
-    const float controls_height = 165;
+    const float controls_height = 188;
 
     ImGui::BeginChild("TX", ImVec2(half, 0), ImGuiChildFlags_Borders);
     ImGui::SeparatorText("TX");

@@ -27,12 +27,14 @@ class QAM : public Modulation {
 
 		IQ modulate(const Frames& signal);
 		Frames demodulate(const IQ& signal, std::size_t frame_size);
+		std::vector<float> soft_demodulate(const IQ& signal) const;
 	
 		unsigned int get_order() const;
 		std::complex<float> nearest(std::complex<float> symbol) const;
 	private:
 		void mqam_set_order(unsigned int order);
 
+		void soft_axis(float value, float* soft_bits) const;
 		unsigned int nearest_level(float value) const;
 		unsigned int get_symbol_index(float I, float Q) const;
 	
