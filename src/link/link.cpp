@@ -24,7 +24,7 @@ const Modulation& Link::get_modulation() const {
     return qam;
 }
 
-IQ Link::transmit(const Frames& data) {
+IQ Link::modulate(const Frames& data) {
     Frames frames = data;
 
     if (interleaver) frames = interleaver->interleave(frames);
@@ -34,7 +34,10 @@ IQ Link::transmit(const Frames& data) {
 }
 
 /**
- * @brief Add white Gaussian noise. The signal has an average power of 1.
+ * @brief Add white Gaussian noise.
+ *
+ * Symbols have an average power of 1 and the RX filter does not change the noise
+ * power, so this gives the wanted SNR on the received symbols.
  */
 void Link::add_noise(IQ& signal) {
     // Half of the noise power on I, half on Q
@@ -48,8 +51,8 @@ void Link::add_noise(IQ& signal) {
     }
 }
 
-Frames Link::receive(const IQ& signal, std::size_t frame_count, std::size_t frame_size) {
-    Frames frames = qam.demodulate(signal, frame_size);
+Frames Link::demodulate(const IQ& symbols, std::size_t frame_count, std::size_t frame_size) {
+    Frames frames = qam.demodulate(symbols, frame_size);
     frames.resize(frame_count); // above 256-QAM, the padding can add a byte at the end
 
     if (settings.scrambler) frames = scrambler.descramble(frames);
@@ -74,9 +77,14 @@ LinkResult Link::run(const Frames& data) {
         }
     }
 
-    result.received = transmit(data);
-    add_noise(result.received);
-    result.decoded = receive(result.received, data.size(), frame_size);
+    result.tx_symbols = modulate(data);
+    result.tx_samples = pulse_shaper.shape(result.tx_symbols);
+
+    result.rx_samples = result.tx_samples;
+    add_noise(result.rx_samples);
+
+    result.rx_symbols = pulse_shaper.unshape(result.rx_samples);
+    result.decoded = demodulate(result.rx_symbols, data.size(), frame_size);
 
     for (std::size_t f = 0; f < data.size(); f++) {
         for (std::size_t i = 0; i < frame_size; i++) {

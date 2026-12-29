@@ -41,6 +41,13 @@ Then build what you need:
 ./build/rttv
 ```
 
+It starts with a test image. To send your own, drop a file on the window, type its path, or
+give it when you start the app:
+
+```bash
+./build/rttv photo.jpg
+```
+
 ## Run the tests
 
 | What | Command |

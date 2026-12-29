@@ -45,7 +45,7 @@ int main() {
     // The settings really change what is sent
     const Frames data = random_frames(1, 100);
     auto on_air = [&](InterleaverType type, bool scrambler) {
-        return QAM(16).demodulate(Link({16, type, scrambler, NO_NOISE}).run(data).received, 100);
+        return QAM(16).demodulate(Link({16, type, scrambler, NO_NOISE}).run(data).rx_symbols, 100);
     };
     CHECK(on_air(InterleaverType::None, false) == data);
     CHECK(on_air(InterleaverType::Block, false) == BlockInterleaver().interleave(data));

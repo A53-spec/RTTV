@@ -18,7 +18,11 @@ FetchContent_Declare(imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
     GIT_TAG v1.93.1
     GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(imgui)
+# Reads image files
+FetchContent_Declare(stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7)
+FetchContent_MakeAvailable(imgui stb)
 
 # ImGui
 add_library(imgui STATIC
@@ -35,6 +39,7 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS src/*.cpp)
 list(REMOVE_ITEM CORE_SOURCES ${PROJECT_SOURCE_DIR}/src/main.cpp)
 add_library(core STATIC ${CORE_SOURCES})
 target_include_directories(core PUBLIC inc)
+target_include_directories(core SYSTEM PRIVATE ${stb_SOURCE_DIR})
 target_link_libraries(core PUBLIC imgui)
 
 add_executable(rttv src/main.cpp)

@@ -1,4 +1,7 @@
+#include "image/image.hpp"
 #include "link/link.hpp"
+#include "signal/spectrum.hpp"
+#include "ui/widgets.hpp"
 
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -6,62 +9,134 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
-#include <cmath>
+#include <cstdio>
 #include <deque>
+#include <string>
 
-static const std::size_t FRAME_COUNT = 4;
-static const std::size_t FRAME_SIZE = 192;  // bytes, a multiple of 3 for 4096-QAM
-static const std::size_t MAX_POINTS = 8000; // points kept on the constellation
+static const std::size_t FRAME_SIZE = 192;      // bytes, a multiple of 3 for 4096-QAM
+static const std::size_t MAX_IMAGE_SIDE = 256;  // pixels, bigger images are made smaller
+static const std::size_t MAX_POINTS = 8000;     // points kept on each constellation
+static const std::size_t SPECTRUM_SIZE = 512;
 
-// Everything the interface shows
+// What one side (TX or RX) shows
+struct Side {
+    Image image;
+    Texture texture;
+    std::deque<std::complex<float>> points;
+    std::vector<float> spectrum;
+
+    void clear_signal() {
+        points.clear();
+        spectrum.clear();
+    }
+
+    void add_signal(const IQ& symbols, const IQ& samples) {
+        for (std::size_t i = 0; i < symbols.getsize(); i++) points.push_back(symbols.get_iq(i));
+        while (points.size() > MAX_POINTS) points.pop_front();
+
+        // Average with the previous ones, or the curve moves too much to be read
+        const std::vector<float> latest = power_spectrum(samples, SPECTRUM_SIZE);
+        if (spectrum.empty()) spectrum = latest;
+        for (std::size_t i = 0; i < spectrum.size(); i++) spectrum[i] = 0.9f * spectrum[i] + 0.1f * latest[i];
+    }
+};
+
 struct App {
     LinkSettings settings;
     Link link{settings};
-    bool running = true;
+    Side tx;
+    Side rx;
 
-    std::deque<std::complex<float>> points;
-    Frames sent;
-    Frames received;
+    Frames frames;            // the TX image
+    std::size_t position = 0; // next frame to send
+    bool sending = true;
+    bool repeat = true;
+    int speed = 8;            // frames sent per screen refresh
+
     std::size_t total_bits = 0;
     std::size_t total_errors = 0;
 
-    // Use the new settings and forget the old results
+    char path[1024] = "";
+    std::string error;
+
+    void set_image(const Image& image) {
+        tx.image = image;
+        tx.texture.update(tx.image);
+        frames = image_to_frames(tx.image, FRAME_SIZE);
+        restart();
+    }
+
+    void open_file(const std::string& filename) {
+        std::snprintf(path, sizeof(path), "%s", filename.c_str());
+
+        auto image = load_image(filename, MAX_IMAGE_SIDE);
+        error = image ? "" : image.error();
+        if (image) set_image(*image);
+    }
+
+    // Send the image again from the top, to an empty RX image
     void restart() {
-        link = Link(settings);
-        points.clear();
+        rx.image = Image(tx.image.width, tx.image.height);
+        rx.texture.update(rx.image);
+        position = 0;
+        sending = true;
+        clear_results();
+    }
+
+    void clear_results() {
+        tx.clear_signal();
+        rx.clear_signal();
         total_bits = 0;
         total_errors = 0;
     }
 
-    // Send random frames and receive them
-    void send() {
-        sent.assign(FRAME_COUNT, Frame(FRAME_SIZE));
-        for (Frame& frame : sent) frame.fill_random();
+    // The image continues with the new settings
+    void apply_settings() {
+        link = Link(settings);
+        clear_results();
+    }
 
-        LinkResult result = link.run(sent);
-        received = result.decoded;
-        total_bits += FRAME_COUNT * FRAME_SIZE * 8;
+    // Send the next part of the image
+    void send() {
+        if (position >= frames.size()) position = 0;
+        const std::size_t count = std::min(static_cast<std::size_t>(speed), frames.size() - position);
+        const auto first = frames.begin() + static_cast<std::ptrdiff_t>(position);
+
+        const LinkResult result = link.run(Frames(first, first + static_cast<std::ptrdiff_t>(count)));
+
+        for (std::size_t i = 0; i < count; i++) write_frame(rx.image, position + i, result.decoded[i]);
+        rx.texture.update(rx.image);
+
+        tx.add_signal(result.tx_symbols, result.tx_samples);
+        rx.add_signal(result.rx_symbols, result.rx_samples);
+        total_bits += count * FRAME_SIZE * 8;
         total_errors += result.bit_errors;
 
-        for (std::size_t i = 0; i < result.received.getsize(); i++) points.push_back(result.received.get_iq(i));
-        while (points.size() > MAX_POINTS) points.pop_front();
+        position += count;
+        if (position >= frames.size() && !repeat) sending = false;
     }
 };
 
-// First bytes of a frame. Wrong ones are red
-static void show_bytes(const char* label, const Frame& frame, const Frame& reference) {
-    ImGui::Text("%s", label);
-    for (std::size_t i = 0; i < 8; i++) {
-        ImGui::SameLine(80.0f + 24.0f * static_cast<float>(i));
-        ImVec4 color = frame[i] == reference[i] ? ImVec4(1, 1, 1, 1) : ImVec4(1, 0.3f, 0.3f, 1);
-        ImGui::TextColored(color, "%02X", frame[i]);
-    }
-}
-
-static void show_controls(App& app) {
+static void show_tx_controls(App& app) {
     static const unsigned int orders[] = {4, 16, 64, 256, 1024, 4096};
     static const char* order_names[] = {"4-QAM (QPSK)", "16-QAM", "64-QAM", "256-QAM", "1024-QAM", "4096-QAM"};
     static const char* interleaver_names[] = {"None", "Block", "Random"}; // same order as InterleaverType
+
+    ImGui::SetNextItemWidth(-130);
+    bool open = ImGui::InputTextWithHint("##path", "Image path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    open |= ImGui::Button("Open");
+    ImGui::SameLine();
+    if (ImGui::Button("Test")) {
+        app.error.clear();
+        app.set_image(test_image());
+    }
+    if (open) app.open_file(app.path);
+    if (!app.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
+        ImGui::TextWrapped("%s", app.error.c_str());
+        ImGui::PopStyleColor();
+    }
 
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
     int interleaver = static_cast<int>(app.settings.interleaver);
@@ -70,87 +145,88 @@ static void show_controls(App& app) {
     ImGui::PushItemWidth(150);
     changed |= ImGui::Combo("Modulation", &order, order_names, 6);
     changed |= ImGui::Combo("Interleaver", &interleaver, interleaver_names, 3);
+    ImGui::SameLine();
     changed |= ImGui::Checkbox("Scrambler", &app.settings.scrambler);
-    changed |= ImGui::SliderFloat("SNR", &app.settings.snr_db, 0.0f, 50.0f, "%.1f dB", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SliderInt("Speed", &app.speed, 1, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
     ImGui::PopItemWidth();
 
     if (changed) {
         app.settings.qam_order = orders[order];
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
-        app.restart();
+        app.apply_settings();
     }
 
-    ImGui::Separator();
-    ImGui::Checkbox("Send continuously", &app.running);
-    ImGui::BeginDisabled(app.running);
-    bool send_once = ImGui::Button("Send once");
-    ImGui::EndDisabled();
-
-    if (changed || app.running || send_once) app.send();
-
-    ImGui::Separator();
-    ImGui::Text("Bits sent:   %zu", app.total_bits);
-    ImGui::Text("Wrong bits:  %zu", app.total_errors);
-    ImGui::Text("Error rate:  %.2e", static_cast<double>(app.total_errors) / static_cast<double>(std::max<std::size_t>(app.total_bits, 1)));
-
-    ImGui::Separator();
-    ImGui::Text("First bytes of the last data");
-    show_bytes("Sent", app.sent[0], app.sent[0]);
-    show_bytes("Received", app.received[0], app.sent[0]);
+    if (ImGui::Button(app.sending ? "Pause" : "Send", ImVec2(60, 0))) app.sending = !app.sending;
+    ImGui::SameLine();
+    if (ImGui::Button("Restart")) app.restart();
+    ImGui::SameLine();
+    ImGui::Checkbox("Repeat", &app.repeat);
+    ImGui::SameLine();
+    ImGui::ProgressBar(static_cast<float>(app.position) / static_cast<float>(app.frames.size()));
 }
 
-static void show_constellation(const App& app) {
-    const float range = 1.6f; // I and Q go from -range to +range
+static void show_rx_controls(App& app) {
+    ImGui::SetNextItemWidth(250);
+    if (ImGui::SliderFloat("SNR", &app.settings.snr_db, 0.0f, 50.0f, "%.1f dB", ImGuiSliderFlags_AlwaysClamp)) {
+        app.apply_settings();
+    }
 
-    // Largest square that fits, centered
-    ImVec2 space = ImGui::GetContentRegionAvail();
-    ImVec2 corner = ImGui::GetCursorScreenPos();
-    float size = std::max(std::min(space.x, space.y), 1.0f);
-    ImVec2 min(corner.x + (space.x - size) / 2, corner.y + (space.y - size) / 2);
-    ImVec2 max(min.x + size, min.y + size);
-    ImVec2 center(min.x + size / 2, min.y + size / 2);
-    float scale = size / (2 * range);
+    ImGui::Text("Bits received: %zu", app.total_bits);
+    ImGui::Text("Wrong bits:    %zu", app.total_errors);
+    ImGui::Text("Error rate:    %.2e", static_cast<double>(app.total_errors) / static_cast<double>(std::max<std::size_t>(app.total_bits, 1)));
+}
 
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->PushClipRect(min, max, true);
-    draw->AddRectFilled(min, max, IM_COL32(15, 15, 20, 255));
-    draw->AddLine(ImVec2(min.x, center.y), ImVec2(max.x, center.y), IM_COL32(80, 80, 80, 255));
-    draw->AddLine(ImVec2(center.x, min.y), ImVec2(center.x, max.y), IM_COL32(80, 80, 80, 255));
+// Image on top, constellation or spectrum below
+static void show_side(const Side& side, const Modulation& modulation, bool ideal_on_top) {
+    side.texture.draw(ImGui::GetContentRegionAvail().y * 0.45f);
 
-    // On screen y goes down, so Q is flipped
-    auto draw_point = [&](std::complex<float> iq, float radius, ImU32 color) {
-        float x = center.x + iq.real() * scale;
-        float y = center.y - iq.imag() * scale;
-        draw->AddRectFilled(ImVec2(x - radius, y - radius), ImVec2(x + radius, y + radius), color);
-    };
-
-    for (std::complex<float> point : app.points) draw_point(point, 1.0f, IM_COL32(80, 200, 255, 160));
-
-    // Ideal points: a square grid, up to the point closest to the top right corner
-    const Modulation& modulation = app.link.get_modulation();
-    int levels = static_cast<int>(std::lround(std::sqrt(modulation.get_order())));
-    float outer = modulation.nearest({10, 10}).real();
-    float step = 2 * outer / static_cast<float>(levels - 1);
-    float radius = levels > 16 ? 0.5f : 2.0f;
-
-    for (int i = 0; i < levels; i++) {
-        for (int j = 0; j < levels; j++) {
-            std::complex<float> ideal(step * static_cast<float>(i) - outer, step * static_cast<float>(j) - outer);
-            draw_point(ideal, radius, IM_COL32(255, 90, 90, 255));
+    if (ImGui::BeginTabBar("Plots")) {
+        if (ImGui::BeginTabItem("Constellation")) {
+            draw_constellation(side.points, modulation, ideal_on_top);
+            ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Spectrum")) {
+            draw_spectrum(side.spectrum);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
-
-    draw->AddText(ImVec2(max.x - 14, center.y + 4), IM_COL32(180, 180, 180, 255), "I");
-    draw->AddText(ImVec2(center.x + 6, min.y + 4), IM_COL32(180, 180, 180, 255), "Q");
-    draw->PopClipRect();
 }
 
-int main() {
+static void show_app(App& app) {
+    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    const float controls_height = 160;
+
+    ImGui::BeginChild("TX", ImVec2(half, 0), ImGuiChildFlags_Borders);
+    ImGui::SeparatorText("TX");
+    ImGui::BeginChild("Controls", ImVec2(0, controls_height));
+    show_tx_controls(app);
+    ImGui::EndChild();
+    show_side(app.tx, app.link.get_modulation(), false);
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+
+    ImGui::BeginChild("RX", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::SeparatorText("RX");
+    ImGui::BeginChild("Controls", ImVec2(0, controls_height));
+    show_rx_controls(app);
+    ImGui::EndChild();
+    show_side(app.rx, app.link.get_modulation(), true);
+    ImGui::EndChild();
+}
+
+static void on_file_drop(GLFWwindow* window, int count, const char** paths) {
+    App* app = static_cast<App*>(glfwGetWindowUserPointer(window));
+    if (count > 0) app->open_file(paths[0]);
+}
+
+int main(int argc, char** argv) {
     // Window + OpenGL context
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-    GLFWwindow* window = glfwCreateWindow(1000, 700, "RTTV", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1200, 850, "RTTV", nullptr, nullptr);
     if (!window) {
         glfwTerminate();
         return 1;
@@ -163,40 +239,38 @@ int main() {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 130");
 
-    App app;
-    app.send();
+    { // The textures of the app must be deleted before the window
+        App app;
+        app.set_image(test_image());
+        if (argc > 1) app.open_file(argv[1]);
 
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
+        glfwSetWindowUserPointer(window, &app);
+        glfwSetDropCallback(window, on_file_drop);
 
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        ImGui::NewFrame();
+        while (!glfwWindowShouldClose(window)) {
+            glfwPollEvents();
+            if (app.sending) app.send();
 
-        // One ImGui window that fills the app: controls on the left, constellation on the right
-        ImGui::SetNextWindowPos(ImVec2(0, 0));
-        ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
-        ImGui::Begin("RTTV", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplGlfw_NewFrame();
+            ImGui::NewFrame();
 
-        ImGui::BeginChild("Controls", ImVec2(290, 0));
-        show_controls(app);
-        ImGui::EndChild();
+            // One ImGui window that fills the app
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+            ImGui::Begin("RTTV", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
+            show_app(app);
+            ImGui::End();
 
-        ImGui::SameLine();
-        ImGui::BeginChild("Constellation");
-        show_constellation(app);
-        ImGui::EndChild();
-
-        ImGui::End();
-
-        ImGui::Render();
-        int w, h;
-        glfwGetFramebufferSize(window, &w, &h);
-        glViewport(0, 0, w, h);
-        glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window);
+            ImGui::Render();
+            int w, h;
+            glfwGetFramebufferSize(window, &w, &h);
+            glViewport(0, 0, w, h);
+            glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            glfwSwapBuffers(window);
+        }
     }
 
     ImGui_ImplOpenGL3_Shutdown();
