@@ -10,9 +10,19 @@
 static const std::size_t DECIMATION = OfdmPlan::DECIMATION;
 static const std::size_t EDGE = OfdmPlan::EDGE;
 
-// OFDM has rare but high peaks. This level leaves room for them, the few higher ones are cut
-static const float LEVEL = 0.22f;
-static const float MAX_SOUND = 0.9f;
+static const float MAX_SOUND = 0.9f; // higher peaks are cut
+
+// OFDM has rare but high peaks. The lower they are, the louder everything else can be. They are
+// lowered by moving the values a little: much less is possible when the points are close
+static float get_level(unsigned int qam_order) {
+    if (qam_order <= 4) return 0.33f;
+    if (qam_order <= 16) return 0.29f;
+    if (qam_order <= 64) return 0.25f;
+    return qam_order <= 256 ? 0.22f : 0.21f;
+}
+
+// Longest move of a value, compared to half the distance between two points
+static const float MAX_MOVE = 0.35f;
 
 OfdmTransmitter::OfdmTransmitter(const OfdmSettings& settings) : plan(settings) {}
 
@@ -21,8 +31,9 @@ OfdmPlan::Samples OfdmTransmitter::to_samples(const Samples& carriers) const {
     for (std::size_t i = 0; i < plan.settings.carriers; i++) data[plan.bin(i)] = carriers[i];
     inverse_fft(data);
 
-    // Average power of 1 for carriers with a power of 1
-    for (auto& value : data) value *= static_cast<float>(data.size()) / std::sqrt(static_cast<float>(plan.settings.carriers));
+    // Same average power for any number of carriers
+    const float level = get_level(order);
+    for (auto& value : data) value *= level * static_cast<float>(data.size()) / std::sqrt(static_cast<float>(plan.settings.carriers));
     return data;
 }
 
@@ -48,46 +59,100 @@ void OfdmTransmitter::add_training() {
     Samples twice = once;
     twice.insert(twice.end(), once.begin(), once.end());
     add_samples(twice, plan.prefix);
-    symbols = 0;
-    started = true;
 }
 
-void OfdmTransmitter::add_symbol() {
-    Samples carriers(plan.settings.carriers);
-    for (std::size_t i = 0; i < plan.settings.carriers; i++) {
-        if (plan.is_pilot[i]) carriers[i] = OfdmPlan::PILOT_LEVEL * plan.random_sign(symbols, i);
+/**
+ * Compute the sound between the samples too, cut its peaks, and look at what this changes on
+ * each carrier. Keep only a small part of it, then do it again: the sum of many small
+ * moves is enough to remove a peak. RX has nothing to do.
+ */
+void OfdmTransmitter::lower_peaks(Samples& carriers) const {
+    const float limit = 0.95f * MAX_SOUND / (get_level(order) * std::numbers::sqrt2_v<float>);
+    const float max_move = MAX_MOVE * std::sqrt(1.5f / static_cast<float>(order - 1));
+    const std::size_t count = plan.settings.carriers;
+    const std::size_t size = 2 * plan.settings.fft_size;
+    const float scale = static_cast<float>(size) / std::sqrt(static_cast<float>(count));
+    auto bin = [&](std::size_t carrier) { return (carrier + size - count / 2) % size; };
+
+    const Samples original = carriers;
+    Samples moves(count);
+    for (int pass = 0; pass < 12; pass++) {
+        Samples samples_between(size);
+        for (std::size_t i = 0; i < count; i++) samples_between[bin(i)] = carriers[i] * scale;
+        inverse_fft(samples_between);
+
+        // Keep only what is above the limit
+        bool too_high = false;
+        for (auto& value : samples_between) {
+            const float height = std::abs(value);
+            too_high |= height > limit;
+            value = height > limit ? value * (1 - limit / height) : 0;
+        }
+        if (!too_high) return;
+
+        fft(samples_between);
+        for (std::size_t i = 0; i < count; i++) {
+            if (plan.is_pilot[i]) continue;
+            moves[i] -= 2.0f / scale * samples_between[bin(i)];
+            const float length = std::abs(moves[i]);
+            if (length > max_move) moves[i] *= max_move / length;
+            carriers[i] = original[i] + moves[i];
+        }
     }
-    for (std::size_t i = 0; i < plan.data_carriers.size(); i++) carriers[plan.data_carriers[i]] = waiting[i];
-    waiting.erase(waiting.begin(), waiting.begin() + static_cast<std::ptrdiff_t>(plan.data_carriers.size()));
-
-    add_samples(to_samples(carriers), plan.prefix);
-    symbols++;
 }
 
-// Complete the last OFDM symbol with values that mean nothing
-void OfdmTransmitter::fill_symbol() {
-    if (waiting.empty()) return;
-    while (waiting.size() < plan.data_carriers.size()) waiting.push_back(plan.random_sign(symbols, plan.data_carriers[waiting.size()]));
-    add_symbol();
-}
+void OfdmTransmitter::add_block() {
+    add_training();
+    const std::size_t count = plan.data_carriers.size();
 
-std::vector<float> OfdmTransmitter::send(const IQ& packet) {
-    if (!started || symbols >= plan.symbols_per_training) {
-        fill_symbol();
-        add_training();
+    // Complete the block with values that mean nothing
+    for (std::size_t i = waiting.size(); i < plan.block_order.size(); i++) waiting.push_back(plan.random_sign(i / count, i % count));
+
+    std::vector<Samples> symbols(plan.block_symbols, Samples(plan.settings.carriers));
+    for (std::size_t i = 0; i < waiting.size(); i++) {
+        const std::size_t place = plan.block_order[i];
+        symbols[place / count][plan.data_carriers[place % count]] = waiting[i];
     }
+    waiting.clear();
 
-    for (std::size_t copy = 1; copy < header_copies(packet.getsize() - HEADER_SYMBOLS); copy++) {
+    for (std::size_t symbol = 0; symbol < symbols.size(); symbol++) {
+        for (std::size_t i = 0; i < plan.settings.carriers; i++) {
+            if (plan.is_pilot[i]) symbols[symbol][i] = OfdmPlan::PILOT_LEVEL * plan.random_sign(symbol, i);
+        }
+        lower_peaks(symbols[symbol]);
+        add_samples(to_samples(symbols[symbol]), plan.prefix);
+    }
+}
+
+std::vector<float> OfdmTransmitter::send(const IQ& packet, unsigned int qam_order) {
+    const std::size_t copies = header_copies(packet.getsize() - HEADER_SYMBOLS);
+    const std::size_t size = (copies - 1) * HEADER_SYMBOLS + packet.getsize();
+
+    // All the packets of a block have the same modulation
+    std::vector<float> sound;
+    if (!waiting.empty() && (qam_order != order || waiting.size() + size > plan.block_order.size())) {
+        add_block();
+        sound = take_sound();
+    }
+    order = qam_order;
+
+    for (std::size_t copy = 1; copy < copies; copy++) {
         for (std::size_t i = 0; i < HEADER_SYMBOLS; i++) waiting.push_back(packet.get_iq(i));
     }
     for (std::size_t i = 0; i < packet.getsize(); i++) waiting.push_back(packet.get_iq(i));
-    while (waiting.size() >= plan.data_carriers.size()) add_symbol();
-    return take_sound();
+
+    // Do not wait for the next packet when there is no room for it
+    if (waiting.size() + size > plan.block_order.size()) {
+        add_block();
+        const std::vector<float> block = take_sound();
+        sound.insert(sound.end(), block.begin(), block.end());
+    }
+    return sound;
 }
 
 std::vector<float> OfdmTransmitter::finish() {
-    if (!started) return {};
-    fill_symbol();
+    if (waiting.empty() && samples.empty()) return {};
+    if (!waiting.empty()) add_block();
 
     // Silence, to push everything out of the filter
     samples.resize(samples.size() + plan.rate_filter.size() / DECIMATION + 1 + EDGE);
@@ -114,7 +179,7 @@ std::vector<float> OfdmTransmitter::take_sound() {
 
             const std::complex<float> carrier(std::polar(1.0, 2 * std::numbers::pi * phase));
             phase = std::fmod(phase + plan.settings.center / OfdmPlan::SOUND_RATE, 1.0);
-            const float value = LEVEL * std::numbers::sqrt2_v<float> * static_cast<float>(DECIMATION) * (sum * carrier).real();
+            const float value = std::numbers::sqrt2_v<float> * static_cast<float>(DECIMATION) * (sum * carrier).real();
             sound.push_back(std::clamp(value, -MAX_SOUND, MAX_SOUND));
         }
     }

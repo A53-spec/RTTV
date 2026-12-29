@@ -23,6 +23,7 @@ class AudioPanel {
         bool is_playing_signal() const;
         bool signal_finished() const; // everything given was heard
         std::size_t signal_missing() const;
+        std::size_t signal_waiting() const; // samples given and not heard yet
         void add_signal(const std::vector<float>& samples);
 
         // Microphone

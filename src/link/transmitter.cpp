@@ -7,12 +7,10 @@ double packet_time(Waveform waveform, const CoderSettings& settings, const OfdmS
         return static_cast<double>(sync_symbols().size() + HEADER_SYMBOLS + data_symbols) * PulseShaper::SAMPLES_PER_SYMBOL / SOUND_RATE;
     }
 
-    // Each training is shared by the packets that follow. Before it, half of an OFDM symbol is empty on average
-    const double size = static_cast<double>(ofdm.fft_size);
-    const double followers = static_cast<double>(ofdm.symbols_per_training());
-    const double time = (followers + 0.5) * 1.25 * size + 2.25 * size; // in samples: see OfdmPlan
-    const double symbols = static_cast<double>(header_copies(data_symbols) * HEADER_SYMBOLS + data_symbols);
-    return symbols / static_cast<double>(ofdm.carriers - ofdm.pilots) * time / followers / OfdmPlan::RATE;
+    // Packets are never cut between two blocks
+    const std::size_t values = header_copies(data_symbols) * HEADER_SYMBOLS + data_symbols;
+    const std::size_t room = ofdm.block_symbols() * (ofdm.carriers - ofdm.pilots);
+    return ofdm.block_time() / static_cast<double>(room / values);
 }
 
 double link_speed(Waveform waveform, const CoderSettings& settings, const OfdmSettings& ofdm) {
@@ -21,8 +19,8 @@ double link_speed(Waveform waveform, const CoderSettings& settings, const OfdmSe
 
 Transmitter::Transmitter(Waveform chosen, const OfdmSettings& settings) : waveform(chosen), ofdm(settings) {}
 
-std::vector<float> Transmitter::send(const IQ& symbols) {
-    if (waveform == Waveform::Ofdm) return ofdm.send(symbols);
+std::vector<float> Transmitter::send(const IQ& symbols, unsigned int qam_order) {
+    if (waveform == Waveform::Ofdm) return ofdm.send(symbols, qam_order);
 
     IQ packet(sync_symbols());
     packet.append(symbols);

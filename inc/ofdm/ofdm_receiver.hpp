@@ -21,45 +21,56 @@ class OfdmReceiver {
         const std::vector<float>& get_levels() const { return levels; }
         const std::vector<float>& get_noise() const { return noise_levels; }
         std::size_t get_training_count() const { return training_count; }
+
+        std::size_t get_damaged_count() const { return damaged_count; } // blocks without any packet found
+        bool is_receiving() const { return following; }                 // in the middle of a block
     private:
         using Samples = OfdmPlan::Samples;
 
         void filter_sound(const std::vector<float>& sound);
 
-        bool find_training();                         // false if more samples are needed
-        float path_level(std::size_t position) const; // energy received by a path that starts here
-        bool is_training(std::size_t position) const;
+        // Training
+        bool find_training(); // false if more samples are needed
+        std::vector<float> path_levels(std::size_t position, std::size_t count) const;
         std::size_t find_start(std::size_t position) const;
         void read_training(std::size_t start);
-        Samples read_carriers(std::size_t position) const; // position of the first sample after the prefix
-        void read_symbol();
-        bool read_header_copies();
-        void decode_packets(std::vector<ReceivedPacket>& packets);
+        double measure_speed(const Samples& first, const Samples& second) const;
+
+        // Data
+        Samples read_carriers(std::size_t position) const;
+        std::size_t next_symbol_end() const;
+        void read_symbol(std::size_t symbol);
+        void reorder_block();
+        std::optional<PacketHeader> read_header_copies(std::size_t start) const;
+        std::vector<ReceivedPacket> decode_block() const;
 
         OfdmPlan plan;
-        Samples expected;               // samples of the training, conjugated, energy of 1
-        std::vector<Samples> smoothing; // see make_smoothing()
+        Samples expected;                 // samples of the training, energy of 1
+        std::vector<Samples> smoothing;   // see make_smoothing()
+        std::vector<float> interpolation; // see make_interpolation()
 
         // Sound -> samples at the OFDM rate, around 0 Hz
         double phase = 0;
         Samples unfiltered;
         Samples samples;
-        std::size_t next = 0; // position of the next search, or of the next OFDM symbol
+        std::size_t next = 0;             // position of the next search
 
-        // After a training
+        // Block being received
         bool following = false;
-        double turn = 0;                 // frequency error, in radians per sample
-        Samples channel;                 // what the room and the sound cards do to each carrier
-        std::vector<float> trust;        // of each carrier: signal / noise
+        double block_start = 0;           // position of the first copy of the training
+        double turn = 0;                  // frequency error, in radians per sample
+        double speed = 0;                 // of the other sound card: 0.0001 when it is slower by 100 parts per million
+        Samples channel;                  // what the room and the sound cards do to each carrier
+        std::vector<float> trust;         // of each carrier: signal / noise
         std::vector<float> levels, noise_levels;
-        std::size_t training_count = 0;
-        std::size_t symbol = 0;          // number of the next OFDM symbol
         float angle = 0, angle_speed = 0; // of all the carriers, in radians
         float slope = 0, slope_speed = 0; // difference between two carriers
 
-        // Values received since the start of the packet, with how much they can be trusted
+        // Values received, with how much they can be trusted
         std::vector<std::complex<float>> values;
         std::vector<float> weights;
-        std::size_t values_start = 0;    // position of the OFDM symbol of the first value
-        std::optional<PacketHeader> header;
+        std::vector<float> errors;        // of the pilots, for each OFDM symbol
+
+        std::size_t training_count = 0;
+        std::size_t damaged_count = 0;
 };

@@ -71,8 +71,10 @@ bool AudioPanel::signal_finished() const {
     return signal.empty() && silence > END_DELAY;
 }
 
+std::size_t AudioPanel::signal_waiting() const { return audio.queued() + signal.size(); }
+
 std::size_t AudioPanel::signal_missing() const {
-    const std::size_t ready = audio.queued() + signal.size();
+    const std::size_t ready = signal_waiting();
     return is_playing_signal() && ready < PLAY_AHEAD ? PLAY_AHEAD - ready : 0;
 }
 

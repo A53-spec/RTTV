@@ -72,12 +72,16 @@ guess them:
 - **Center**: middle of the signal. Small speakers are weak below 1 kHz. A voice radio needs about 1500 Hz.
 - **Carriers**: more carriers are faster, but use more bandwidth.
 - **Pilots**: known values, used to follow the speed of the sound cards. Fewer pilots are a bit faster.
-- **Spacing**: between two carriers. 6 Hz accepts the longest echoes. 23 or 47 Hz is better for a radio, or
-  when something moves.
+- **Spacing**: between two carriers. 3 Hz is good in a room. 1.5 Hz accepts even longer echoes, but
+  only with a center below about 5 kHz. 23 or 47 Hz is better for a radio, or when something moves.
+
+OFDM sends the packets in blocks of about 4 seconds (8 with 1.5 Hz), mixed together: a short noise damages
+all of them a little, and the error correction repairs them. So RX shows nothing before the end of the first
+block, and a video is about 10 seconds late. Always use an error correction with 256-QAM and above.
 
 When the image does not arrive, look at the **Channel** tab of RX: it shows the signal and the noise received
 on each carrier. Move the center to where the signal is the highest above the noise. In a room, start with
-QPSK and LDPC 1/2.
+16-QAM and LDPC 1/2, then try 64-QAM. If nothing arrives, try QPSK.
 
 **Compression** makes the image much faster to send. Each packet can be decoded alone, so a lost
 packet is only a small hole, filled the next time the image is sent with **Repeat**. Choose

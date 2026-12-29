@@ -21,7 +21,7 @@ int main() {
     // Both directions give the values back
     std::mt19937 rng(1);
     std::normal_distribution<float> random(0, 1);
-    for (std::size_t size : {1, 2, 256, 2048}) {
+    for (std::size_t size : {1, 2, 256, 2048, 256, 16384}) {
         Samples data(size);
         for (auto& value : data) value = {random(rng), random(rng)};
         Samples copy = data;

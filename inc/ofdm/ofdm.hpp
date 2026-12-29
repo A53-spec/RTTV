@@ -13,7 +13,9 @@
  * - The prefix repeats the end of each OFDM symbol: echoes shorter than it do no harm.
  * - Pilots are known values in each OFDM symbol, to follow the speed of the sound cards.
  *
- * Several packets follow the same training. A new one is sent every 1 or 2 seconds.
+ * A block is a training and the OFDM symbols that follow it. The values of its packets are
+ * mixed in the whole block: a short noise damages all of them a little, instead of destroying
+ * a few. So the packets are only known at the end of the block.
  */
 
 // The header is sent several times before long data: without it, a packet that is still readable
@@ -30,16 +32,17 @@ static constexpr std::size_t MAX_HEADER_COPIES = 3;
 struct OfdmSettings {
     // Good for a speaker and a microphone in a room: 2.5 to 5.5 kHz
     double center = 4000;        // Hz, middle of the signal
-    std::size_t carriers = 511;  // with the pilots
-    std::size_t pilots = 28;     // more: follows changes better. Fewer: faster
-    std::size_t fft_size = 1024; // 128, 256, 512 or 1024. Bigger: closer and slower carriers, longer echoes accepted
+    std::size_t carriers = 1023; // with the pilots
+    std::size_t pilots = 56;     // more: follows changes better. Fewer: faster
+    std::size_t fft_size = 2048; // 128 to 4096, a power of 2. Bigger: closer and slower carriers, longer echoes accepted
 
     bool operator==(const OfdmSettings&) const = default;
 
     double spacing() const;     // Hz between two carriers
     double bandwidth() const;   // Hz
     std::size_t max_carriers() const;
-    std::size_t symbols_per_training() const; // 1 to 2 seconds
+    std::size_t block_symbols() const;  // OFDM symbols after each training
+    double block_time() const;          // seconds, with the training
 
     // The closest values that work
     OfdmSettings limited() const;
@@ -66,13 +69,16 @@ class OfdmPlan {
         std::size_t prefix;               // samples
         std::size_t symbol;               // samples, with the prefix
         std::size_t training_size;        // samples, with the prefix
-        std::size_t symbols_per_training;
+        std::size_t block_symbols;        // after each training
 
         std::vector<bool> is_pilot;       // for each carrier
 
         // Carrier used by each data value of an OFDM symbol. Neighbours are far from each other,
         // because an echo often removes several carriers in a row
         std::vector<std::size_t> data_carriers;
+
+        // Place of each value of the packets in a block: OFDM symbol x data_carriers.size() + data carrier
+        std::vector<std::size_t> block_order;
 
         Samples training;                 // values of the carriers
 

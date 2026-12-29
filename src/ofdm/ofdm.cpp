@@ -7,6 +7,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 static const double MAX_BANDWIDTH = 4500; // Hz. The OFDM samples cannot hold much more
 static const double MARGIN = 300;         // Hz that the filter needs on each side
@@ -17,13 +18,23 @@ double OfdmSettings::spacing() const { return static_cast<double>(OfdmPlan::RATE
 
 double OfdmSettings::bandwidth() const { return static_cast<double>(carriers) * spacing(); }
 
-std::size_t OfdmSettings::symbols_per_training() const { return std::max<std::size_t>(5120 / fft_size, 10); }
+std::size_t OfdmSettings::block_symbols() const {
+    // About 4 seconds, with enough room for the longest packet (QPSK, LDPC 1/2)
+    const std::size_t longest = 1800;
+    const std::size_t data_carriers = carriers - pilots;
+    return std::max({24000 / (fft_size + fft_size / 4), std::size_t{8}, (longest + data_carriers - 1) / data_carriers});
+}
+
+double OfdmSettings::block_time() const {
+    const std::size_t prefix = fft_size / 4;
+    return static_cast<double>(prefix + 2 * fft_size + block_symbols() * (prefix + fft_size)) / static_cast<double>(OfdmPlan::RATE);
+}
 
 std::size_t OfdmSettings::max_carriers() const { return static_cast<std::size_t>(MAX_BANDWIDTH / spacing()); }
 
 OfdmSettings OfdmSettings::limited() const {
     OfdmSettings result = *this;
-    result.fft_size = std::bit_floor(std::clamp<std::size_t>(fft_size, 128, 1024));
+    result.fft_size = std::bit_floor(std::clamp<std::size_t>(fft_size, 128, 4096));
     result.carriers = std::clamp<std::size_t>(carriers, 16, result.max_carriers());
     result.pilots = std::clamp<std::size_t>(pilots, 4, result.carriers / 3);
 
@@ -62,7 +73,7 @@ OfdmPlan::OfdmPlan(const OfdmSettings& chosen) : settings(chosen) {
     prefix = settings.fft_size / 4;
     symbol = prefix + settings.fft_size;
     training_size = prefix + 2 * settings.fft_size;
-    symbols_per_training = settings.symbols_per_training();
+    block_symbols = settings.block_symbols();
 
     // Pilots at a regular distance
     is_pilot.resize(carriers);
@@ -76,6 +87,11 @@ OfdmPlan::OfdmPlan(const OfdmSettings& chosen) : settings(chosen) {
     std::size_t step = left.size() / 5 + 1;
     while (std::gcd(step, left.size()) != 1) step++;
     for (std::size_t i = 0; i < left.size(); i++) data_carriers.push_back(left[i * step % left.size()]);
+
+    // Random order. std::shuffle can be different on another computer
+    for (std::size_t i = 0; i < block_symbols * data_carriers.size(); i++) block_order.push_back(i);
+    std::mt19937 rng(1);
+    for (std::size_t i = block_order.size() - 1; i > 0; i--) std::swap(block_order[i], block_order[rng() % (i + 1)]);
 
     // These phases give a sound without high peaks, so it can be louder than the data
     for (std::size_t i = 0; i < carriers; i++) {

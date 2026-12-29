@@ -26,7 +26,7 @@ static Sound make_sound(CoderSettings settings, Waveform waveform = Waveform::Of
     Sound sound(1234);
     auto add = [&](const Sound& part) { sound.insert(sound.end(), part.begin(), part.end()); };
     for (int i = 0; i < PACKETS; i++) {
-        add(transmitter.send(make_symbols({settings, 256, 192, static_cast<uint16_t>(i), 0}, data[static_cast<std::size_t>(i)])));
+        add(transmitter.send(make_symbols({settings, 256, 192, static_cast<uint16_t>(i), 0}, data[static_cast<std::size_t>(i)]), settings.qam_order));
     }
     add(transmitter.finish());
     sound.resize(sound.size() + 3000);
@@ -95,7 +95,7 @@ int main() {
     auto with = [](unsigned int order, FecType fec) { return CoderSettings{order, InterleaverType::Block, true, fec}; };
 
     // The plan is right for any settings: every carrier is used once
-    for (std::size_t fft_size : {128, 256, 512, 1024}) {
+    for (std::size_t fft_size : {128, 256, 512, 1024, 2048, 4096}) {
         for (std::size_t carriers : {0, 17, 64, 100, 511, 5000}) {
             for (std::size_t pilots : {0, 7, 28, 5000}) {
                 const OfdmSettings settings = OfdmSettings{100, carriers, pilots, fft_size}.limited();
@@ -104,6 +104,8 @@ int main() {
                 std::set<std::size_t> used(plan.data_carriers.begin(), plan.data_carriers.end());
                 CHECK(used.size() == plan.data_carriers.size() && used.size() == settings.carriers - settings.pilots);
                 CHECK(std::none_of(used.begin(), used.end(), [&](std::size_t carrier) { return plan.is_pilot[carrier]; }));
+                std::set<std::size_t> places(plan.block_order.begin(), plan.block_order.end());
+                CHECK(places.size() == plan.block_symbols * plan.data_carriers.size() && *places.rbegin() == places.size() - 1);
                 CHECK(settings.center - settings.bandwidth() / 2 >= 299 && settings.bandwidth() <= 4500);
             }
         }
@@ -115,7 +117,7 @@ int main() {
 
     // Different settings
     const CoderSettings common = with(16, FecType::Ldpc34);
-    for (OfdmSettings settings : {OfdmSettings{1800, 127, 14, 256}, {600, 16, 4, 128}, {15000, 96, 32, 128}, {5000, 383, 20, 512}, {4000, 768, 28, 1024}, {3000, 200, 4, 1024}}) {
+    for (OfdmSettings settings : {OfdmSettings{1800, 127, 14, 256}, {600, 16, 4, 128}, {15000, 96, 32, 128}, {5000, 383, 20, 512}, {4000, 768, 28, 1024}, {3000, 200, 4, 1024}, {4000, 1535, 40, 2048}, {4000, 2047, 112, 4096}}) {
         ofdm = settings.limited();
         std::printf("%.0f Hz, %zu carriers, %zu pilots, FFT %zu: ", ofdm.center, ofdm.carriers, ofdm.pilots, ofdm.fft_size);
         CHECK(receive("", add_noise(make_sound(common), 25), common) == PACKETS);
@@ -145,8 +147,8 @@ int main() {
     // Perfect sound, all the modulations and error corrections
     for (unsigned int modulation : {4, 16, 64, 256, 1024, 4096}) {
         for (FecType fec : {FecType::None, FecType::Conv34, FecType::Ldpc34, FecType::Ldpc12}) {
-            if (modulation > 256 && fec == FecType::None) continue; // the highest peaks are cut: they need a correction, and can still damage a header, with the packets that follow
-            CHECK(receive("Perfect", make_sound(with(modulation, fec)), with(modulation, fec)) >= (modulation >= 256 ? PACKETS * 2 / 3 : PACKETS - 1));
+            if (modulation > 64 && fec == FecType::None) continue; // a single cut peak damages all the packets of the block
+            CHECK(receive("Perfect", make_sound(with(modulation, fec)), with(modulation, fec)) >= PACKETS - 1);
         }
     }
     CHECK(receive("Small parts", sound, normal, 7) == PACKETS);
@@ -157,7 +159,7 @@ int main() {
     for (float& value : quiet) value *= -0.01f;
     CHECK(receive("Quiet", quiet, normal) == PACKETS);
     const int late = receive("Late", {sound.begin() + 20000, sound.end()}, normal);
-    CHECK(late >= PACKETS / 2 && late < PACKETS);
+    CHECK(late >= PACKETS / 3 && late < PACKETS);
 
     // Two transmissions, one after the other
     Sound twice = sound;
@@ -180,7 +182,7 @@ int main() {
 
     // A speaker with weak low frequencies, in a room with 0.3 s of echo as loud as the sound
     ofdm = {};
-    const CoderSettings room = with(4, FecType::Ldpc12);
+    const CoderSettings room = with(16, FecType::Ldpc12);
     Sound weak = make_sound(room);
     for (int pass = 0; pass < 4; pass++) {
         float last_input = 0;
@@ -200,7 +202,29 @@ int main() {
         energy += tail.back().second * tail.back().second;
     }
     for (auto& echo : tail) echo.second /= std::sqrt(energy);
-    CHECK(receive("Room", add_noise(add_echoes(weak, tail), 20), room) >= PACKETS - 1);
+    CHECK(receive("Room", add_noise(add_echoes(weak, tail), 25), room) >= PACKETS - 1);
+
+    // Short and very loud noises, a bit less than one each second
+    Sound door = make_sound(room);
+    std::normal_distribution<float> slam(0, 1);
+    for (std::size_t i = 30000; i < door.size(); i++) {
+        if (i % 60000 < 5000) door[i] += slam(room_rng);
+    }
+    CHECK(receive("Short noises", door, room) == PACKETS);
+
+    // The peaks are low enough: nothing is cut, and it is loud
+    for (unsigned int modulation : {4, 16}) {
+        const Sound loud = make_sound(with(modulation, FecType::Ldpc34));
+        double level = 0;
+        for (float value : loud) level += value * value / static_cast<double>(loud.size());
+        CHECK(std::sqrt(level) > 0.28);
+        CHECK(std::count_if(loud.begin(), loud.end(), [](float value) { return std::abs(value) >= 0.8999f; }) < 10);
+    }
+
+    // Two different sound cards with the default settings
+    for (double speed : {1.0002, 0.9998}) {
+        CHECK(receive("Speed", change_speed(make_sound(with(1024, FecType::Ldpc34)), speed), with(1024, FecType::Ldpc34)) >= PACKETS - 1);
+    }
     ofdm = {1800, 127, 14, 256};
 
     // Two different sound cards: 100 parts per million is a bad case
@@ -213,14 +237,17 @@ int main() {
     Sound nothing(48000 * 10);
     CHECK(OfdmReceiver(ofdm).process(nothing).empty());
     OfdmReceiver silent(ofdm);
-    CHECK(silent.get_levels().empty() && silent.get_training_count() == 0);
+    CHECK(silent.get_levels().empty() && !silent.is_receiving() && silent.get_training_count() == 0);
     std::mt19937 rng(1);
     std::normal_distribution<float> noise(0, 0.1f);
     for (float& value : nothing) value = noise(rng);
     CHECK(silent.process(nothing).empty());
     CHECK(silent.get_training_count() == 0);
     OfdmReceiver listening(ofdm);
-    listening.process(sound);
+    CHECK(listening.process({sound.begin(), sound.begin() + 48000}).empty()); // the block is not complete
+    CHECK(listening.is_receiving());
+    listening.process({sound.begin() + 48000, sound.end()});
+    CHECK(!listening.is_receiving() && listening.get_damaged_count() == 0);
     CHECK(listening.get_training_count() >= 2 && listening.get_levels().size() == ofdm.carriers && listening.get_noise().size() == ofdm.carriers);
 
     if (failures == 0) std::printf("All tests passed\n");
