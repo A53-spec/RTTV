@@ -19,10 +19,12 @@ bool FileDialog::available() {
     return pfd::settings::available();
 }
 
-void FileDialog::open_image() {
+void FileDialog::open_file() {
     if (impl->open || impl->save) return;
-    impl->open.emplace("Choose an image", pfd::path::home(),
-                       std::vector<std::string>{"Images", "*.png *.jpg *.jpeg *.bmp *.gif *.tga *.ppm *.PNG *.JPG *.JPEG", "All files", "*"});
+    impl->open.emplace("Choose an image or a video", pfd::path::home(),
+                       std::vector<std::string>{"Images and videos",
+                                                "*.png *.jpg *.jpeg *.bmp *.gif *.tga *.ppm *.PNG *.JPG *.JPEG "
+                                                "*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.MP4 *.MOV", "All files", "*"});
 }
 
 void FileDialog::save_image(const std::string& default_name) {

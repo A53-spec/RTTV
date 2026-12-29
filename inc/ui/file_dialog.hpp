@@ -16,7 +16,7 @@ class FileDialog {
         static bool available(); // false on a Linux without zenity or kdialog
 
         // Do nothing if a window is already open
-        void open_image();
+        void open_file(); // image or video
         void save_image(const std::string& default_name);
 
         // Name of the chosen file, given once. Nothing while waiting or when cancelled

@@ -201,3 +201,47 @@ void draw_spectrum(const std::vector<float>& power, float max_khz) {
 
     draw->PopClipRect();
 }
+
+void draw_channel(const std::vector<float>& levels, const std::vector<float>& noise, double first, double last) {
+    const float bottom = -60.0f; // dB, 0 is the strongest carrier
+
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 space = ImGui::GetContentRegionAvail();
+    const ImVec2 max(min.x + std::max(space.x, 1.0f), min.y + std::max(space.y, 1.0f));
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(min, max, true);
+    draw->AddRectFilled(min, max, BACKGROUND);
+
+    auto y_of = [&](float db) { return min.y + 10 + std::min(db / bottom, 1.0f) * (max.y - min.y - 10); };
+    auto x_of = [&](float position) { return min.x + position * (max.x - min.x); }; // 0 is left, 1 is right
+
+    char text[32];
+    for (float db = 0; db > bottom; db -= 10) {
+        draw->AddLine(ImVec2(min.x, y_of(db)), ImVec2(max.x, y_of(db)), GRID);
+        std::snprintf(text, sizeof(text), "%.0f dB", db);
+        draw->AddText(ImVec2(min.x + 4, y_of(db) + 2), LABEL, text);
+    }
+    for (float position : {0.25f, 0.5f, 0.75f}) {
+        draw->AddLine(ImVec2(x_of(position), min.y), ImVec2(x_of(position), max.y), GRID);
+        std::snprintf(text, sizeof(text), "%.0f Hz", first + position * (last - first));
+        draw->AddText(ImVec2(x_of(position) + 4, max.y - 16), LABEL, text);
+    }
+
+    if (levels.empty()) {
+        draw->AddText(ImVec2(min.x + 60, y_of(-25)), LABEL, "Nothing received in OFDM yet");
+    } else {
+        const float strongest = *std::max_element(levels.begin(), levels.end());
+        auto draw_line = [&](const std::vector<float>& values, ImU32 color) {
+            std::vector<ImVec2> line;
+            for (std::size_t i = 0; i < values.size(); i++) {
+                line.push_back(ImVec2(x_of(static_cast<float>(i) / static_cast<float>(values.size() - 1)), y_of(values[i] - strongest)));
+            }
+            draw->AddPolyline(line.data(), static_cast<int>(line.size()), color, 0, 1.5f);
+        };
+        draw_line(noise, RED);
+        draw_line(levels, BLUE);
+        draw->AddText(ImVec2(max.x - 60, min.y + 12), BLUE, "Signal");
+        draw->AddText(ImVec2(max.x - 60, min.y + 28), RED, "Noise");
+    }
+    draw->PopClipRect();
+}

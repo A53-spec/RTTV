@@ -136,6 +136,12 @@ int main() {
 
     // Nothing to send
     CHECK(qpsk.soft_demodulate(IQ()).empty());
+
+    // Weights: a symbol that is not trusted gives soft bits closer to zero
+    const std::vector<float> same = qpsk.soft_demodulate(s4);
+    const std::vector<float> weighted = qpsk.soft_demodulate(s4, {1, 0.5f, 0, 1}); // 2 bits per symbol, bit 7 first
+    CHECK(weighted[7] == same[7] && weighted[5] == same[5] / 2 && weighted[3] == 0 && weighted[0] == same[0]);
+    CHECK_INVALID(qpsk.soft_demodulate(s4, {1, 1}));
     CHECK(qpsk.modulate({}).getsize() == 0);
     CHECK(qpsk.demodulate(IQ(), 2).empty());
 

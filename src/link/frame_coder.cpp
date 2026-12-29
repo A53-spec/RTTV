@@ -45,8 +45,8 @@ IQ FrameCoder::encode(const Frames& data) {
     return qam.modulate(frames);
 }
 
-Frames FrameCoder::decode(const IQ& symbols, std::size_t frame_count, std::size_t frame_size) {
-    if (fec) return decode_fec(symbols, frame_count, frame_size);
+Frames FrameCoder::decode(const IQ& symbols, std::size_t frame_count, std::size_t frame_size, const std::vector<float>& weights) {
+    if (fec) return decode_fec(symbols, frame_count, frame_size, weights);
 
     Frames frames = qam.demodulate(symbols, frame_size);
     frames.resize(frame_count); // above 256-QAM, the padding can add a byte at the end
@@ -58,8 +58,8 @@ Frames FrameCoder::decode(const IQ& symbols, std::size_t frame_count, std::size_
 }
 
 // Same steps, but on soft bits: the error correction repairs more when it knows which bits are not sure
-Frames FrameCoder::decode_fec(const IQ& symbols, std::size_t frame_count, std::size_t frame_size) {
-    const std::vector<float> received = qam.soft_demodulate(symbols);
+Frames FrameCoder::decode_fec(const IQ& symbols, std::size_t frame_count, std::size_t frame_size, const std::vector<float>& weights) {
+    const std::vector<float> received = qam.soft_demodulate(symbols, weights);
     const std::size_t size = coded_size(frame_size);
     if (received.size() < frame_count * size * 8) {
         throw std::invalid_argument("Not enough symbols to decode the frames");

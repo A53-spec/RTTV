@@ -29,14 +29,16 @@ class FrameCoder {
         explicit FrameCoder(const CoderSettings& settings);
 
         IQ encode(const Frames& data);
-        Frames decode(const IQ& symbols, std::size_t frame_count, std::size_t frame_size);
+
+        // weights: how much each symbol can be trusted, for the error correction. Empty = all the same
+        Frames decode(const IQ& symbols, std::size_t frame_count, std::size_t frame_size, const std::vector<float>& weights = {});
 
         // Number of symbols for one frame
         std::size_t count_symbols(std::size_t frame_size) const;
 
         const Modulation& get_modulation() const;
     private:
-        Frames decode_fec(const IQ& symbols, std::size_t frame_count, std::size_t frame_size);
+        Frames decode_fec(const IQ& symbols, std::size_t frame_count, std::size_t frame_size, const std::vector<float>& weights);
         std::size_t coded_size(std::size_t frame_size) const; // bytes sent for one frame
 
         const Fec* fec; // null when not used

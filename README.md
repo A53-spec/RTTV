@@ -6,11 +6,12 @@ NBTV
 - CMake 3.16 or newer, `make` and git
 - A C++23 compiler with `std::expected` (GCC 12 or newer)
 - GLFW 3 and OpenGL
+- `ffmpeg` with AV1 (`libaom-av1` and `libdav1d`), only to send and receive videos
 
 On Ubuntu/Debian:
 
 ```bash
-sudo apt install build-essential cmake git libglfw3-dev libgl-dev
+sudo apt install build-essential cmake git libglfw3-dev libgl-dev ffmpeg
 ```
 
 Dear ImGui is downloaded automatically the first time you configure.
@@ -48,10 +49,35 @@ its path, or give it when you start the app:
 ./build/rttv photo.jpg
 ```
 
-To send an image with sound:
+Videos and animated GIFs work in the same way (`./build/rttv video.mp4`). They are sent in AV1,
+in 160 x 120 without their sound, with 10 pictures per second (5 or 2 when the link is slow). The quality follows the speed
+of the link: use the highest modulation that works. After a lost packet, the picture can stop
+for a few seconds, so keep the error correction on.
+
+To send an image or a video with sound:
 
 1. RX: choose the microphone and press **Listen**, on the same computer or on another one.
 2. TX: choose the speaker and press **Send**.
+
+**Waveform** chooses how the data becomes a sound:
+
+| Choice | Sound | Speed (LDPC 3/4) | Use it when |
+| --- | --- | --- | --- |
+| OFDM | 3 kHz wide, where you want | 2.8 (QPSK) to 12 kbit/s (4096-QAM) | You use a speaker and a microphone, or a radio |
+| Single carrier | 2.5 to 17.5 kHz | 15 (QPSK) to 50 kbit/s (4096-QAM) | You use a cable |
+
+The OFDM settings are at the top of the window. TX and RX **must use the same values**, RX cannot
+guess them:
+
+- **Center**: middle of the signal. Small speakers are weak below 1 kHz. A voice radio needs about 1500 Hz.
+- **Carriers**: more carriers are faster, but use more bandwidth.
+- **Pilots**: known values, used to follow the speed of the sound cards. Fewer pilots are a bit faster.
+- **Spacing**: between two carriers. 6 Hz accepts the longest echoes. 23 or 47 Hz is better for a radio, or
+  when something moves.
+
+When the image does not arrive, look at the **Channel** tab of RX: it shows the signal and the noise received
+on each carrier. Move the center to where the signal is the highest above the noise. In a room, start with
+QPSK and LDPC 1/2.
 
 **Compression** makes the image much faster to send. Each packet can be decoded alone, so a lost
 packet is only a small hole, filled the next time the image is sent with **Repeat**. Choose

@@ -42,5 +42,8 @@ class Waterfall {
 // Symbols in blue and ideal points in red, in the space left
 void draw_constellation(const std::deque<std::complex<float>>& points, const Modulation& modulation, bool ideal_on_top);
 
+// Signal and noise received on each carrier in dB, from first to last (Hz), in the space left
+void draw_channel(const std::vector<float>& levels, const std::vector<float>& noise, double first, double last);
+
 // Spectrum of a sound in dB, from 0 to max_khz, in the space left
 void draw_spectrum(const std::vector<float>& power, float max_khz);

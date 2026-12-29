@@ -27,7 +27,7 @@ class QAM : public Modulation {
 
 		IQ modulate(const Frames& signal);
 		Frames demodulate(const IQ& signal, std::size_t frame_size);
-		std::vector<float> soft_demodulate(const IQ& signal) const;
+		std::vector<float> soft_demodulate(const IQ& signal, const std::vector<float>& weights = {}) const;
 	
 		unsigned int get_order() const;
 		std::complex<float> nearest(std::complex<float> symbol) const;

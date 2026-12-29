@@ -142,14 +142,23 @@ void QAM::soft_axis(float value, float* soft_bits) const {
 /**
 * @brief Demodulate an IQ signal into soft bits, for the error correction.
 * @return 8 values for each whole byte received, in the order of Frame::getbit().
+* @throws std::invalid_argument if there are weights, but not one per symbol.
 */
-std::vector<float> QAM::soft_demodulate(const IQ& signal) const {
+std::vector<float> QAM::soft_demodulate(const IQ& signal, const std::vector<float>& weights) const {
+	if (!weights.empty() && weights.size() != signal.getsize()) {
+		throw std::invalid_argument("QAM needs one weight per symbol");
+	}
+
 	std::vector<float> sent(signal.getsize() * k); // in the order of the symbols
 
 	for (std::size_t i = 0; i < signal.getsize(); i++) {
 		const std::complex<float> iq = signal.get_iq(i);
 		soft_axis(iq.imag(), &sent[i * k]);
 		soft_axis(iq.real(), &sent[i * k + k / 2]);
+
+		if (!weights.empty()) {
+			for (std::size_t bit = i * k; bit < (i + 1) * k; bit++) sent[bit] *= weights[i];
+		}
 	}
 
 	// The left bit of each byte is sent first, but it is bit 7 of the frame

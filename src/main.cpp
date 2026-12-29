@@ -1,11 +1,12 @@
 #include "image/image_codec.hpp"
 #include "link/packet_receiver.hpp"
-#include "signal/pulse_shaper.hpp"
+#include "link/transmitter.hpp"
+#include "ofdm/ofdm_receiver.hpp"
 #include "signal/spectrum.hpp"
-#include "signal/upconverter.hpp"
 #include "ui/audio_panel.hpp"
 #include "ui/file_dialog.hpp"
 #include "ui/widgets.hpp"
+#include "video/video_link.hpp"
 
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -13,10 +14,13 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 static const std::size_t FRAME_SIZE = PACKET_DATA_SIZE;
@@ -25,10 +29,12 @@ static const std::size_t MAX_POINTS = 8000;     // points kept on each constella
 static const std::size_t SPECTRUM_SIZE = 2048;
 static const std::size_t PREVIEW_FRAMES = 16;   // shown by TX when nothing is sent
 static const double RATE_TIME = 3;              // seconds used to measure the speed of RX
-static const double CARRIER = 10000;            // Hz, the sound goes from 2.5 to 17.5 kHz
 
+static const char* WAVEFORM_NAMES[] = {"Single carrier, 15 kHz", "OFDM"}; // same order as Waveform
 static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
 static const char* FEC_NAMES[] = {"None", "Convolutional 3/4", "LDPC 3/4", "LDPC 1/2"}; // same order as FecType
+
+static const char* TYPE_NAMES[] = {"", ", compressed", ", video"}; // same order as DataType
 
 static const char* COMPRESSION_NAMES[] = {"None", "High quality", "Medium quality", "Low quality"};
 static const int COMPRESSION_QUALITIES[] = {0, 85, 50, 20}; // for compress_image(), 0 = not compressed
@@ -87,23 +93,33 @@ struct App {
     Side tx;
     Side rx;
     FileDialog dialog;
-    std::string error; // of the image file
+    std::string error; // of the file
     char path[1024] = "";
+
+    OfdmSettings ofdm;         // of TX and RX
 
     // TX
     CoderSettings settings{.fec = FecType::Ldpc34};
     QAM tx_modulation{settings.qam_order};
-    PulseShaper pulse_shaper;
-    Upconverter upconverter{CARRIER / AudioDevice::SAMPLE_RATE};
+    Transmitter transmitter{Waveform::Ofdm};
     int compression = 2;      // index in COMPRESSION_QUALITIES
     Frames frames;            // the image
+    std::string video_file;   // empty when an image is sent
+    std::optional<VideoSender> video;
+    uint16_t video_index = 0; // number of the next packet
     std::size_t position = 0; // next frame to send
     bool sending = false;
     bool repeat = true;
-    double packet_time = 1;   // length of the last packet made, in seconds
 
     // RX. Everything comes from the microphone, nothing from TX
-    PacketReceiver receiver{CARRIER / AudioDevice::SAMPLE_RATE};
+    // The two waveforms are always searched
+    PacketReceiver receiver{SINGLE_CARRIER_CENTER / SOUND_RATE};
+    OfdmReceiver ofdm_receiver;
+    std::size_t trainings = 0;  // found by the OFDM receiver
+    double last_training = -10; // time, in seconds
+    Waveform last_waveform = Waveform::Ofdm;
+    std::optional<VideoReceiver> rx_video;
+    std::string rx_error;
     PacketHeader last_header;
     QAM rx_modulation{4};
     std::size_t packets = 0;
@@ -130,12 +146,12 @@ struct App {
             while (sending && audio.signal_missing() > 0) send_frame();
 
             if (!sending) {
-                audio.add_signal(upconverter.finish());
+                audio.add_signal(transmitter.finish());
                 if (audio.signal_finished()) audio.stop_signal();
             }
         } else {
             sending = false; // the speaker was stopped or unplugged
-            upconverter.finish();
+            transmitter.finish();
         }
 
         if (const auto file = dialog.file_to_open()) open_file(*file);
@@ -143,13 +159,35 @@ struct App {
 
         audio.update();
         if (!audio.get_heard().empty()) receive();
+
+        if (rx_video) {
+            if (const auto picture = rx_video->next(glfwGetTime())) {
+                rx.image = *picture;
+                rx.texture.update(rx.image);
+            }
+        }
     }
 
     // --- TX ---
 
     void set_image(const Image& image) {
         tx.image = image;
+        video_file.clear();
+        video.reset();
         prepare_frames();
+    }
+
+    void set_video(const std::string& filename, const Image& first_picture) {
+        tx.image = first_picture;
+        tx.texture.update(tx.image);
+        video_file = filename;
+        video.reset();
+        if (sending) video.emplace(filename);
+
+        // Only to show a signal before sending
+        frames = Frames(PREVIEW_FRAMES, Frame(FRAME_SIZE));
+        for (Frame& frame : frames) frame.fill_random();
+        refresh_tx();
     }
 
     void prepare_frames() {
@@ -171,9 +209,19 @@ struct App {
     void open_file(const std::string& filename) {
         std::snprintf(path, sizeof(path), "%s", filename.c_str());
 
-        auto image = load_image(filename, MAX_IMAGE_SIDE);
-        error = image ? "" : image.error();
-        if (image) set_image(*image);
+        // A GIF can be both. An image is much faster to try
+        const std::string extension = std::filesystem::path(filename).extension().string();
+        const bool gif = extension == ".gif" || extension == ".GIF";
+        const auto image = load_image(filename, MAX_IMAGE_SIDE);
+        error.clear();
+        if (image && !(gif && is_video(filename))) {
+            set_image(*image);
+            return;
+        }
+
+        const auto picture = read_first_picture(filename);
+        if (picture) set_video(filename, *picture);
+        else error = picture.error();
     }
 
     // Show the signal of the new image or settings, even when nothing is sent
@@ -182,43 +230,70 @@ struct App {
         tx.clear_plots();
         if (sending) return; // the next packets will be shown
 
-        Upconverter preview(CARRIER / AudioDevice::SAMPLE_RATE);
+        Transmitter preview(transmitter.get_waveform(), ofdm);
         const std::size_t count = std::min(PREVIEW_FRAMES, frames.size());
-        for (std::size_t i = 0; i < count; i++) make_sound(i * frames.size() / count, preview); // from the whole image
+        for (std::size_t i = 0; i < count; i++) make_sound(frames[i * frames.size() / count], 0, preview); // from the whole image
+    }
+
+    void set_waveform(Waveform waveform) {
+        const std::vector<float> end = transmitter.finish();
+        if (audio.is_playing_signal()) audio.add_signal(end);
+        transmitter = Transmitter(waveform, ofdm);
+        refresh_tx();
+    }
+
+    void set_ofdm(const OfdmSettings& new_settings) {
+        ofdm = new_settings;
+        ofdm_receiver = OfdmReceiver(ofdm);
+        set_waveform(transmitter.get_waveform());
     }
 
     void start_sending() {
         if (position >= frames.size()) position = 0;
+        if (!video_file.empty() && (!video || video->finished())) video.emplace(video_file);
         if (!audio.is_playing_signal()) audio.start_signal();
         sending = audio.is_playing_signal();
         tx.clear_plots();
         if (!sending) refresh_tx();
     }
 
+    void restart() {
+        position = 0;
+        if (video) video.emplace(video_file);
+    }
+
     void send_frame() {
+        if (video) {
+            const Frame data = video->next_packet(FRAME_SIZE, tx_speed(), repeat);
+            audio.add_signal(make_sound(data, video_index++, transmitter));
+            if (const auto picture = video->take_picture()) tx.texture.update(*picture);
+            if (video->finished()) sending = false;
+            return;
+        }
+
         if (position >= frames.size()) position = 0;
-        audio.add_signal(make_sound(position, upconverter));
+        audio.add_signal(make_sound(frames[position], position, transmitter));
 
         position++;
         if (position >= frames.size() && !repeat) sending = false;
     }
 
     // Sound of one frame. It is also added to the TX plots
-    std::vector<float> make_sound(std::size_t index, Upconverter& converter) {
-        const PacketHeader header = {settings, static_cast<uint16_t>(tx.image.width), static_cast<uint16_t>(tx.image.height),
-                                     static_cast<uint16_t>(index), 0, COMPRESSION_QUALITIES[compression] != 0};
-        const IQ symbols = make_packet(header, frames[index]);
-        const std::vector<float> sound = converter.convert(pulse_shaper.shape(symbols), symbols.getsize() * PulseShaper::SAMPLES_PER_SYMBOL);
+    std::vector<float> make_sound(const Frame& data, std::size_t index, Transmitter& output) {
+        DataType type = COMPRESSION_QUALITIES[compression] != 0 ? DataType::Compressed : DataType::Pixels;
+        if (!video_file.empty()) type = DataType::Video;
 
-        const std::size_t data_start = sync_symbols().size() + HEADER_SYMBOLS;
-        tx.add_points(symbols.slice(data_start, symbols.getsize() - data_start));
+        const PacketHeader header = {settings, static_cast<uint16_t>(tx.image.width), static_cast<uint16_t>(tx.image.height),
+                                     static_cast<uint16_t>(index), 0, type};
+        const IQ symbols = make_symbols(header, data);
+        const std::vector<float> sound = output.send(symbols);
+
+        tx.add_points(symbols.slice(HEADER_SYMBOLS, symbols.getsize() - HEADER_SYMBOLS));
         tx.add_sound(sound);
-        packet_time = static_cast<double>(sound.size()) / AudioDevice::SAMPLE_RATE;
         return sound;
     }
 
-    // Speed of the image data, without the sync and the header, in kbit/s
-    double tx_speed() const { return FRAME_SIZE * 8 / packet_time / 1000; }
+    double tx_speed() const { return link_speed(transmitter.get_waveform(), settings, ofdm); } // kbit/s
 
     // --- RX ---
 
@@ -226,6 +301,8 @@ struct App {
         std::fill(rx.image.pixels.begin(), rx.image.pixels.end(), uint8_t{0});
         rx.texture.update(rx.image);
         rx.clear_plots();
+        rx_video.reset();
+        rx_error.clear();
         packets = 0;
         damaged = 0;
         repaired = 0;
@@ -270,16 +347,47 @@ struct App {
     void set_listening(bool on) {
         audio.set_listening(on);
         if (on) {
-            receiver = PacketReceiver(CARRIER / AudioDevice::SAMPLE_RATE);
+            receiver = PacketReceiver(SINGLE_CARRIER_CENTER / SOUND_RATE);
+            ofdm_receiver = OfdmReceiver(ofdm);
             clear_rx();
+        }
+    }
+
+    void receive_image(const ReceivedPacket& packet) {
+        const PacketHeader& header = packet.header;
+        rx_video.reset();
+        if (rx.image.width != header.width || rx.image.height != header.height) rx.image = Image(header.width, header.height);
+
+        // A few wrong bits change a few pixels, but everything in compressed data
+        if (header.type == DataType::Pixels) write_frame(rx.image, header.frame_index, packet.data);
+        else if (packet.intact) decompress_frame(rx.image, packet.data);
+    }
+
+    void receive_video(uint16_t index, const Frame& data) {
+        if (!rx_error.empty()) return;
+        if (!rx_video) rx_video.emplace();
+        rx_video->set_rate(video_rate(link_speed(last_waveform, last_header.settings, ofdm)));
+        try {
+            rx_video->add(index, data);
+        } catch (const std::runtime_error& problem) {
+            rx_error = problem.what(); // ffmpeg is not installed
         }
     }
 
     // Decode the sound of the microphone
     void receive() {
         rx.add_sound(audio.get_heard());
-        const std::vector<ReceivedPacket> received = receiver.process(audio.get_heard());
+        receive(receiver.process(audio.get_heard()), Waveform::SingleCarrier);
+        receive(ofdm_receiver.process(audio.get_heard()), Waveform::Ofdm);
+        if (ofdm_receiver.get_training_count() != trainings) {
+            trainings = ofdm_receiver.get_training_count();
+            if (trainings > 0) last_training = glfwGetTime();
+        }
 
+        while (!intact_times.empty() && glfwGetTime() - intact_times.front() > RATE_TIME) intact_times.pop_front();
+    }
+
+    void receive(const std::vector<ReceivedPacket>& received, Waveform waveform) {
         for (const ReceivedPacket& packet : received) {
             const PacketHeader& header = packet.header;
             if (header.width == 0 || header.height == 0 || header.width > MAX_IMAGE_SIDE || header.height > MAX_IMAGE_SIDE) continue;
@@ -288,13 +396,14 @@ struct App {
                 rx_modulation = QAM(header.settings.qam_order);
                 rx.points.clear();
             }
-            if (rx.image.width != header.width || rx.image.height != header.height) rx.image = Image(header.width, header.height);
-
-            // A few wrong bits change a few pixels, but everything in compressed data
-            if (!header.compressed) write_frame(rx.image, header.frame_index, packet.data);
-            else if (packet.intact) decompress_frame(rx.image, packet.data);
-            rx.add_points(packet.symbols);
             last_header = header;
+            last_waveform = waveform;
+            if (header.type == DataType::Video) {
+                if (packet.intact) receive_video(header.frame_index, packet.data);
+            } else {
+                receive_image(packet);
+            }
+            rx.add_points(packet.symbols);
             quality = packet.quality;
             last_packet = glfwGetTime();
             packets++;
@@ -306,7 +415,6 @@ struct App {
             }
         }
 
-        while (!intact_times.empty() && glfwGetTime() - intact_times.front() > RATE_TIME) intact_times.pop_front();
         if (!received.empty()) rx.texture.update(rx.image);
     }
 };
@@ -317,7 +425,7 @@ static void show_tx_controls(App& app) {
 
     // Image
     ImGui::SetNextItemWidth(-130);
-    const bool typed = ImGui::InputTextWithHint("##path", "Image path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool typed = ImGui::InputTextWithHint("##path", "Image or video path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     const bool open = ImGui::Button("Open");
     ImGui::SameLine();
@@ -325,7 +433,7 @@ static void show_tx_controls(App& app) {
         app.error.clear();
         app.set_image(test_image());
     }
-    if (open && FileDialog::available()) app.dialog.open_image();
+    if (open && FileDialog::available()) app.dialog.open_file();
     else if (open || typed) app.open_file(app.path);
     if (!app.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
@@ -333,11 +441,15 @@ static void show_tx_controls(App& app) {
         ImGui::PopStyleColor();
     }
 
+    const bool is_video = !app.video_file.empty();
+    ImGui::BeginDisabled(is_video);
     ImGui::SetNextItemWidth(150);
     if (ImGui::Combo("Compression", &app.compression, COMPRESSION_NAMES, 4)) app.prepare_frames();
+    ImGui::EndDisabled();
     ImGui::SameLine(248);
     const double size = static_cast<double>(app.frames.size() * FRAME_SIZE);
-    ImGui::Text("%.1f kB, %.0f times smaller", size / 1000, std::max(1.0, static_cast<double>(app.tx.image.pixels.size()) / size));
+    if (is_video) ImGui::Text("AV1 video, %zu x %zu, %d pictures/s", VIDEO_WIDTH, VIDEO_HEIGHT, video_rate(app.tx_speed()));
+    else ImGui::Text("%.1f kB, %.0f times smaller", size / 1000, std::max(1.0, static_cast<double>(app.tx.image.pixels.size()) / size));
 
     // Signal
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
@@ -347,6 +459,10 @@ static void show_tx_controls(App& app) {
 
     ImGui::PushItemWidth(150);
     changed |= ImGui::Combo("Modulation", &order, order_names, 6);
+    ImGui::SameLine(248);
+    int waveform = static_cast<int>(app.transmitter.get_waveform());
+    ImGui::SetNextItemWidth(200);
+    const bool new_waveform = ImGui::Combo("Waveform", &waveform, WAVEFORM_NAMES, 2);
     changed |= ImGui::Combo("Error correction", &fec, FEC_NAMES, 4);
     changed |= ImGui::Combo("Interleaver", &interleaver, INTERLEAVER_NAMES, 3);
     ImGui::SameLine(248);
@@ -359,6 +475,7 @@ static void show_tx_controls(App& app) {
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
         app.refresh_tx();
     }
+    if (new_waveform) app.set_waveform(static_cast<Waveform>(waveform));
 
     app.audio.show_speaker();
 
@@ -367,12 +484,16 @@ static void show_tx_controls(App& app) {
         else app.start_sending();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Restart")) app.position = 0;
+    if (ImGui::Button("Restart")) app.restart();
     ImGui::SameLine();
     ImGui::Checkbox("Repeat", &app.repeat);
     ImGui::SameLine();
     char text[64];
-    std::snprintf(text, sizeof(text), "%.1f kbit/s, %.1f s per image", app.tx_speed(), app.packet_time * static_cast<double>(app.frames.size()));
+    if (is_video) {
+        ImGui::Text("%.1f kbit/s, %.0f s sent", app.tx_speed(), app.video ? app.video->get_time() : 0.0);
+        return;
+    }
+    std::snprintf(text, sizeof(text), "%.1f kbit/s, %.1f s per image", app.tx_speed(), packet_time(app.transmitter.get_waveform(), app.settings, app.ofdm) * static_cast<double>(app.frames.size()));
     ImGui::ProgressBar(static_cast<float>(app.position) / static_cast<float>(app.frames.size()), ImVec2(-1, 0), text);
 }
 
@@ -391,25 +512,75 @@ static void show_rx_controls(App& app) {
 
     if (!listening) ImGui::TextDisabled("Not listening");
     else if (app.packets > 0 && glfwGetTime() - app.last_packet < 1) ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Receiving");
+    else if (glfwGetTime() - app.last_training < 5) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "OFDM found but too damaged, see Channel");
     else ImGui::Text("Waiting for a signal...");
 
     if (app.packets == 0) return;
     const CoderSettings& settings = app.last_header.settings;
-    ImGui::Text("Detected:         %u-QAM, interleaver: %s, scrambler: %s%s", settings.qam_order,
-                INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off",
-                app.last_header.compressed ? ", compressed" : "");
+    ImGui::Text("Detected:         %s, %u-QAM%s", app.last_waveform == Waveform::Ofdm ? "OFDM" : "Single carrier",
+                settings.qam_order, TYPE_NAMES[static_cast<int>(app.last_header.type)]);
+    ImGui::Text("Interleaver:      %s, scrambler: %s", INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off");
     ImGui::Text("Signal quality:   %.1f dB, speed: %.1f kbit/s", app.quality, app.rx_speed());
     ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
                 100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
     if (settings.fec == FecType::None) ImGui::Text("Error correction: None");
     else ImGui::Text("Error correction: %s, %.2f %% of the bits repaired", FEC_NAMES[static_cast<int>(settings.fec)], 100 * app.repaired);
+    if (!app.rx_error.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", app.rx_error.c_str());
     if (!app.save_message.empty()) {
         ImGui::TextColored(app.save_failed ? ImVec4(1, 0.4f, 0.4f, 1) : ImVec4(0.4f, 1, 0.4f, 1), "%s", app.save_message.c_str());
     }
 }
 
-// Image on top, plots below
-static void show_side(Side& side, const Modulation& modulation, bool ideal_on_top) {
+// Used by TX and RX. The changes are applied when the mouse button is released
+static void show_ofdm_controls(App& app) {
+    static const char* spacings[] = {"47 Hz", "23 Hz", "12 Hz", "6 Hz"}; // FFT of 128, 256, 512, 1024
+    static OfdmSettings edited;
+    bool done = false;
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("OFDM, same on both computers:");
+    ImGui::PushItemWidth(120);
+
+    ImGui::SameLine();
+    float center = static_cast<float>(edited.center);
+    if (ImGui::SliderFloat("Center", &center, 600, 18000, "%.0f Hz", ImGuiSliderFlags_Logarithmic)) edited.center = std::round(center / 50) * 50;
+    done |= ImGui::IsItemDeactivatedAfterEdit();
+
+    ImGui::SameLine();
+    int carriers = static_cast<int>(edited.carriers);
+    if (ImGui::SliderInt("Carriers", &carriers, 16, static_cast<int>(edited.max_carriers()))) edited.carriers = static_cast<std::size_t>(std::max(carriers, 0));
+    done |= ImGui::IsItemDeactivatedAfterEdit();
+
+    ImGui::SameLine();
+    int pilots = static_cast<int>(edited.pilots);
+    if (ImGui::SliderInt("Pilots", &pilots, 4, static_cast<int>(edited.carriers / 3))) edited.pilots = static_cast<std::size_t>(std::max(pilots, 0));
+    done |= ImGui::IsItemDeactivatedAfterEdit();
+
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(70);
+    int spacing = std::countr_zero(edited.fft_size) - 7;
+    if (ImGui::Combo("Spacing", &spacing, spacings, 4)) {
+        // Keep the same bandwidth
+        const std::size_t size = std::size_t{128} << spacing;
+        edited.carriers = edited.carriers * size / edited.fft_size;
+        edited.pilots = edited.pilots * size / edited.fft_size;
+        edited.fft_size = size;
+        done = true;
+    }
+    ImGui::PopItemWidth();
+
+    const OfdmSettings valid = edited.limited();
+    ImGui::SameLine();
+    ImGui::Text("%.0f to %.0f Hz", valid.center - valid.bandwidth() / 2, valid.center + valid.bandwidth() / 2);
+
+    if (done) {
+        edited = valid;
+        if (edited != app.ofdm) app.set_ofdm(edited);
+    }
+}
+
+// Image on top, plots below. Only RX has a channel
+static void show_side(Side& side, const Modulation& modulation, bool ideal_on_top, const App* channel = nullptr) {
     side.texture.draw(ImGui::GetContentRegionAvail().y * 0.45f);
 
     if (ImGui::BeginTabBar("Plots")) {
@@ -421,6 +592,12 @@ static void show_side(Side& side, const Modulation& modulation, bool ideal_on_to
             draw_spectrum(side.spectrum, AudioDevice::SAMPLE_RATE / 2000.0f);
             ImGui::EndTabItem();
         }
+        if (channel && ImGui::BeginTabItem("Channel")) {
+            const OfdmSettings& ofdm = channel->ofdm;
+            draw_channel(channel->ofdm_receiver.get_levels(), channel->ofdm_receiver.get_noise(),
+                         ofdm.center - ofdm.bandwidth() / 2, ofdm.center + ofdm.bandwidth() / 2);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Waterfall")) {
             side.waterfall.draw(AudioDevice::SAMPLE_RATE / 2000.0f, static_cast<float>(SPECTRUM_SIZE) / AudioDevice::SAMPLE_RATE);
             ImGui::EndTabItem();
@@ -430,6 +607,8 @@ static void show_side(Side& side, const Modulation& modulation, bool ideal_on_to
 }
 
 static void show_app(App& app) {
+    show_ofdm_controls(app);
+
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
     const float controls_height = 211;
 
@@ -448,7 +627,7 @@ static void show_app(App& app) {
     ImGui::BeginChild("Controls", ImVec2(0, controls_height));
     show_rx_controls(app);
     ImGui::EndChild();
-    show_side(app.rx, app.rx_modulation, true);
+    show_side(app.rx, app.rx_modulation, true, &app);
     ImGui::EndChild();
 }
 
