@@ -23,6 +23,9 @@ Run all commands from the project root. Configure once first:
 cmake -B build
 ```
 
+Builds are optimized (`Release`) by default. To use a debugger, configure with
+`cmake -B build -DCMAKE_BUILD_TYPE=Debug` instead.
+
 Then build what you need:
 
 | What | Command |
