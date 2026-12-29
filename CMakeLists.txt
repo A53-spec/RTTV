@@ -28,7 +28,12 @@ FetchContent_Declare(miniaudio
     URL https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
     URL_HASH SHA256=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
     DOWNLOAD_NO_EXTRACT TRUE)
-FetchContent_MakeAvailable(imgui stb miniaudio)
+# Open and save windows of the desktop, a single file
+FetchContent_Declare(file_dialogs
+    URL https://raw.githubusercontent.com/samhocevar/portable-file-dialogs/c12ea8c9a727f5320a2b4570aee863bbede2a204/portable-file-dialogs.h
+    URL_HASH SHA256=5cb1e6e63af588a274c676519be4cd763ce77904632c58a5b1393b438d1c7c6a
+    DOWNLOAD_NO_EXTRACT TRUE)
+FetchContent_MakeAvailable(imgui stb miniaudio file_dialogs)
 
 # ImGui
 add_library(imgui STATIC
@@ -45,7 +50,7 @@ file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS src/*.cpp)
 list(REMOVE_ITEM CORE_SOURCES ${PROJECT_SOURCE_DIR}/src/main.cpp)
 add_library(core STATIC ${CORE_SOURCES})
 target_include_directories(core PUBLIC inc)
-target_include_directories(core SYSTEM PRIVATE ${stb_SOURCE_DIR} ${miniaudio_SOURCE_DIR})
+target_include_directories(core SYSTEM PRIVATE ${stb_SOURCE_DIR} ${miniaudio_SOURCE_DIR} ${file_dialogs_SOURCE_DIR})
 target_link_libraries(core PUBLIC imgui Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(rttv src/main.cpp)

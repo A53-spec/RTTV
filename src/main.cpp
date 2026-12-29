@@ -4,6 +4,7 @@
 #include "signal/spectrum.hpp"
 #include "signal/upconverter.hpp"
 #include "ui/audio_panel.hpp"
+#include "ui/file_dialog.hpp"
 #include "ui/widgets.hpp"
 
 #include "imgui.h"
@@ -13,7 +14,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <deque>
+#include <filesystem>
 #include <string>
 
 static const std::size_t FRAME_SIZE = PACKET_DATA_SIZE;
@@ -21,6 +24,7 @@ static const std::size_t MAX_IMAGE_SIDE = 256;  // pixels, bigger images are mad
 static const std::size_t MAX_POINTS = 8000;     // points kept on each constellation
 static const std::size_t SPECTRUM_SIZE = 2048;
 static const std::size_t PREVIEW_FRAMES = 16;   // shown by TX when nothing is sent
+static const double RATE_TIME = 3;              // seconds used to measure the speed of RX
 static const double CARRIER = 10000;            // Hz, the sound goes from 2.5 to 17.5 kHz
 
 static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
@@ -73,6 +77,7 @@ struct App {
     AudioPanel audio;
     Side tx;
     Side rx;
+    FileDialog dialog;
     std::string error; // of the image file
     char path[1024] = "";
 
@@ -85,6 +90,7 @@ struct App {
     std::size_t position = 0; // next frame to send
     bool sending = false;
     bool repeat = true;
+    double packet_time = 1;   // length of the last packet made, in seconds
 
     // RX. Everything comes from the microphone, nothing from TX
     PacketReceiver receiver{CARRIER / AudioDevice::SAMPLE_RATE};
@@ -94,6 +100,9 @@ struct App {
     std::size_t damaged = 0;
     float quality = 0;        // dB
     double last_packet = 0;   // time, in seconds
+    std::deque<double> intact_times; // of the last intact packets
+    std::string save_message;
+    bool save_failed = false;
 
     App() {
         set_image(test_image());
@@ -115,6 +124,9 @@ struct App {
             sending = false; // the speaker was stopped or unplugged
             upconverter.finish();
         }
+
+        if (const auto file = dialog.file_to_open()) open_file(*file);
+        if (const auto file = dialog.file_to_save()) save_received(*file);
 
         audio.update();
         if (!audio.get_heard().empty()) receive();
@@ -175,8 +187,12 @@ struct App {
         const std::size_t data_start = sync_symbols().size() + HEADER_SYMBOLS;
         tx.add_points(symbols.slice(data_start, symbols.getsize() - data_start));
         tx.add_sound(sound);
+        packet_time = static_cast<double>(sound.size()) / AudioDevice::SAMPLE_RATE;
         return sound;
     }
+
+    // Speed of the image data, without the sync and the header, in kbit/s
+    double tx_speed() const { return FRAME_SIZE * 8 / packet_time / 1000; }
 
     // --- RX ---
 
@@ -186,6 +202,42 @@ struct App {
         rx.clear_plots();
         packets = 0;
         damaged = 0;
+        intact_times.clear();
+        save_message.clear();
+    }
+
+    // Speed really received, only counting the intact packets, in kbit/s
+    double rx_speed() const {
+        if (intact_times.size() < 2 || glfwGetTime() - intact_times.back() > 1) return 0;
+        const double time = intact_times.back() - intact_times.front();
+        return time > 0 ? static_cast<double>(intact_times.size() - 1) * FRAME_SIZE * 8 / time / 1000 : 0;
+    }
+
+    void ask_save() {
+        char name[64];
+        const std::time_t now = std::time(nullptr);
+        std::strftime(name, sizeof(name), "rttv_%Y-%m-%d_%H-%M-%S.png", std::localtime(&now));
+
+        if (FileDialog::available()) dialog.save_image(name);
+        else save_received(name); // in the current folder
+    }
+
+    void save_received(std::string filename) {
+        std::filesystem::path file(filename);
+        save_failed = true;
+
+        // The save window only asks before replacing the exact name that was typed
+        if (file.extension() != ".png" && file.extension() != ".PNG") {
+            file += ".png";
+            if (std::filesystem::exists(file)) {
+                save_message = file.filename().string() + " already exists";
+                return;
+            }
+        }
+
+        const auto result = save_png(rx.image, file.string());
+        save_failed = !result;
+        save_message = result ? "Saved: " + file.string() : result.error();
     }
 
     void set_listening(bool on) {
@@ -217,9 +269,11 @@ struct App {
             quality = packet.quality;
             last_packet = glfwGetTime();
             packets++;
-            if (!packet.intact) damaged++;
+            if (packet.intact) intact_times.push_back(last_packet);
+            else damaged++;
         }
 
+        while (!intact_times.empty() && glfwGetTime() - intact_times.front() > RATE_TIME) intact_times.pop_front();
         if (!received.empty()) rx.texture.update(rx.image);
     }
 };
@@ -230,15 +284,16 @@ static void show_tx_controls(App& app) {
 
     // Image
     ImGui::SetNextItemWidth(-130);
-    bool open = ImGui::InputTextWithHint("##path", "Image path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool typed = ImGui::InputTextWithHint("##path", "Image path, or drop a file on the window", app.path, sizeof(app.path), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    open |= ImGui::Button("Open");
+    const bool open = ImGui::Button("Open");
     ImGui::SameLine();
     if (ImGui::Button("Test")) {
         app.error.clear();
         app.set_image(test_image());
     }
-    if (open) app.open_file(app.path);
+    if (open && FileDialog::available()) app.dialog.open_image();
+    else if (open || typed) app.open_file(app.path);
     if (!app.error.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.4f, 1));
         ImGui::TextWrapped("%s", app.error.c_str());
@@ -274,7 +329,9 @@ static void show_tx_controls(App& app) {
     ImGui::SameLine();
     ImGui::Checkbox("Repeat", &app.repeat);
     ImGui::SameLine();
-    ImGui::ProgressBar(static_cast<float>(app.position) / static_cast<float>(app.frames.size()));
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.1f kbit/s, %.0f s per image", app.tx_speed(), app.packet_time * static_cast<double>(app.frames.size()));
+    ImGui::ProgressBar(static_cast<float>(app.position) / static_cast<float>(app.frames.size()), ImVec2(-1, 0), text);
 }
 
 static void show_rx_controls(App& app) {
@@ -285,6 +342,10 @@ static void show_rx_controls(App& app) {
     ImGui::SameLine();
     if (ImGui::Button("Clear")) app.clear_rx();
     ImGui::SameLine();
+    ImGui::BeginDisabled(app.packets == 0);
+    if (ImGui::Button("Save")) app.ask_save();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
 
     if (!listening) ImGui::TextDisabled("Not listening");
     else if (app.packets > 0 && glfwGetTime() - app.last_packet < 1) ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "Receiving");
@@ -294,9 +355,12 @@ static void show_rx_controls(App& app) {
     const CoderSettings& settings = app.last_header.settings;
     ImGui::Text("Detected:         %u-QAM, interleaver: %s, scrambler: %s", settings.qam_order,
                 INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off");
-    ImGui::Text("Signal quality:   %.1f dB", app.quality);
+    ImGui::Text("Signal quality:   %.1f dB, speed: %.1f kbit/s", app.quality, app.rx_speed());
     ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
                 100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
+    if (!app.save_message.empty()) {
+        ImGui::TextColored(app.save_failed ? ImVec4(1, 0.4f, 0.4f, 1) : ImVec4(0.4f, 1, 0.4f, 1), "%s", app.save_message.c_str());
+    }
 }
 
 // Image on top, constellation or spectrum below

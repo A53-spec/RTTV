@@ -23,6 +23,9 @@ struct Image {
 // Read a picture file (PNG, JPEG, BMP...). It is made smaller if a side is longer than max_side
 std::expected<Image, std::string> load_image(const std::string& filename, std::size_t max_side);
 
+// Write a PNG file. Replaces the file if it exists
+std::expected<void, std::string> save_png(const Image& image, const std::string& filename);
+
 // Built-in picture, used before a file is loaded
 Image test_image();
 

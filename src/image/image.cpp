@@ -2,6 +2,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -46,6 +48,16 @@ std::expected<Image, std::string> load_image(const std::string& filename, std::s
 
     stbi_image_free(data);
     return image;
+}
+
+std::expected<void, std::string> save_png(const Image& image, const std::string& filename) {
+    const int width = static_cast<int>(image.width);
+    const int height = static_cast<int>(image.height);
+
+    if (image.pixels.empty() || stbi_write_png(filename.c_str(), width, height, 3, image.pixels.data(), width * 3) == 0) {
+        return std::unexpected("Cannot write image '" + filename + "'");
+    }
+    return {};
 }
 
 /**

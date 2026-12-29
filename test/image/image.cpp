@@ -50,6 +50,15 @@ int main() {
     CHECK(one && one->pixels == std::vector<uint8_t>({128, 0, 128})); // average of both
     std::remove(name.c_str());
 
+    // Save as PNG and read again: nothing is lost
+    const std::string png = "image_test.png";
+    CHECK(save_png(image, png).has_value());
+    const auto saved = load_image(png, 256);
+    CHECK(saved && saved->width == image.width && saved->height == image.height && saved->pixels == image.pixels);
+    std::remove(png.c_str());
+    CHECK(!save_png(image, "does_not_exist/image.png"));
+    CHECK(!save_png(Image(), png));
+
     // Not an image
     CHECK(!load_image("does_not_exist.png", 256));
 

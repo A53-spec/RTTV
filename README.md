@@ -41,8 +41,8 @@ Then build what you need:
 ./build/rttv
 ```
 
-It starts with a test image. To send your own, drop a file on the window, type its path, or
-give it when you start the app:
+It starts with a test image. To send your own, press **Open**, drop a file on the window, type
+its path, or give it when you start the app:
 
 ```bash
 ./build/rttv photo.jpg
@@ -53,7 +53,8 @@ To send an image with sound:
 1. RX: choose the microphone and press **Listen**, on the same computer or on another one.
 2. TX: choose the speaker and press **Send**.
 
-RX finds the modulation and the other settings by itself. Nothing is played or recorded before
+RX finds the modulation and the other settings by itself. **Save** writes the received image as
+a PNG file. Nothing is played or recorded before
 you press these buttons.
 
 Start with QPSK and a cable between the output and the input. Turn off the noise reduction and
