@@ -31,7 +31,7 @@ int main() {
         ImGui::NewFrame();
 
         // Your UI goes here
-        ImGui::Begin("Hello");
+        ImGui::Begin("Hello", nullptr, ImGuiWindowFlags_NoMove);
         ImGui::Text("Hello, world!");
         if (ImGui::Button("Click me")) counter++;
         ImGui::Text("Clicked %d times", counter);

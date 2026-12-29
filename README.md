@@ -1,2 +1,65 @@
 # RTTV
 NBTV
+
+## Requirements
+
+- CMake 3.16 or newer, `make` and git
+- A C++23 compiler with `std::expected` (GCC 12 or newer)
+- GLFW 3 and OpenGL
+
+On Ubuntu/Debian:
+
+```bash
+sudo apt install build-essential cmake git libglfw3-dev libgl-dev
+```
+
+Dear ImGui is downloaded automatically the first time you configure.
+
+## Build
+
+Run all commands from the project root. Configure once first:
+
+```bash
+cmake -B build
+```
+
+Then build what you need:
+
+| What | Command |
+| --- | --- |
+| Everything (app and tests) | `cmake --build build -j 8` |
+| Only the app | `cmake --build build -j 8 --target rttv` |
+| Only the tests | `cmake --build build -j 8 --target tests` |
+| One test | `cmake --build build -j 8 --target test_signal_frame` |
+
+## Run the app
+
+```bash
+./build/rttv
+```
+
+## Run the tests
+
+| What | Command |
+| --- | --- |
+| All tests | `ctest --test-dir build --output-on-failure` |
+| One test | `ctest --test-dir build --output-on-failure -R '^test_signal_frame$'` |
+| All tests in `test/signal/` | `ctest --test-dir build --output-on-failure -R '^test_signal_'` |
+| List the tests | `ctest --test-dir build -N` |
+
+`ctest --test-dir` needs CMake 3.20 or newer. With an older version, run `ctest` from inside `build/`.
+
+You can also run a test directly:
+
+```bash
+./build/test_signal_frame
+```
+
+## Add code or tests
+
+New `.cpp` files are found automatically, with no change to `CMakeLists.txt`.
+
+- **Code:** put `.cpp` files in `src/` and headers in `inc/`.
+- **Tests:** put a `.cpp` file with its own `main()` in `test/`. Return 0 if it passes and anything else if it fails.
+
+Tests are named after their path: `test/signal/frame.cpp` becomes `test_signal_frame`.
