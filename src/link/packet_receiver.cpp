@@ -167,11 +167,11 @@ std::vector<ReceivedPacket> PacketReceiver::process(const std::vector<float>& so
         }
 
         const FrameCoder coder(header->settings);
-        const std::size_t data_symbols = coder.count_symbols(PACKET_DATA_SIZE);
+        const std::size_t data_symbols = count_symbols(header->settings, 1);
         const std::size_t end = start + data_start + data_symbols * STEP;
         if (end + MARGIN > samples.size()) break; // wait for the rest
 
-        packets.push_back(decode_packet(*header, read_symbols(start + data_start, data_symbols, coder.get_modulation())));
+        packets.push_back(decode_group(*header, 1, read_symbols(start + data_start, data_symbols, coder.get_modulation()))[0]);
 
         search = end - 4 * STEP; // the next packet can start right after this one
     }

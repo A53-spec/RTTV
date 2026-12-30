@@ -28,8 +28,8 @@ class Transmitter {
     public:
         explicit Transmitter(Waveform waveform, const OfdmSettings& ofdm = {});
 
-        // symbols: from make_symbols(). OFDM returns nothing until it has a full block of packets
-        std::vector<float> send(const IQ& symbols, unsigned int qam_order);
+        // OFDM returns nothing until it has a full block of packets
+        std::vector<float> send(const PacketHeader& header, const Frame& data);
         std::vector<float> finish(); // end of the sound, when no other packet follows
         double waiting_time() const { return waveform == Waveform::Ofdm ? ofdm.waiting_time() : 0; } // seconds, sent but not returned yet
 

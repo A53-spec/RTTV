@@ -26,7 +26,7 @@ static Sound make_sound(CoderSettings settings, Waveform waveform = Waveform::Of
     Sound sound(1234);
     auto add = [&](const Sound& part) { sound.insert(sound.end(), part.begin(), part.end()); };
     for (int i = 0; i < PACKETS; i++) {
-        add(transmitter.send(make_symbols({settings, 256, 192, static_cast<uint16_t>(i), 0}, data[static_cast<std::size_t>(i)]), settings.qam_order));
+        add(transmitter.send({settings, 256, 192, static_cast<uint16_t>(i)}, data[static_cast<std::size_t>(i)]));
     }
     add(transmitter.finish());
     sound.resize(sound.size() + 3000);
@@ -250,6 +250,62 @@ int main() {
     CHECK(!listening.is_receiving() && listening.get_damaged_count() == 0);
     CHECK(listening.get_training_count() >= 2 && listening.get_levels().size() == ofdm.carriers && listening.get_noise().size() == ofdm.carriers);
 
+    // The other rates, and the longest packet in a narrow band where it barely has room
+    const OfdmSettings usual = ofdm;
+    for (FecType fec : {FecType::Ldpc25, FecType::Ldpc23, FecType::Ldpc45, FecType::Ldpc89}) {
+        CHECK(receive("Rates", add_noise(make_sound(with(16, fec)), 25), with(16, fec)) == PACKETS);
+    }
+    ofdm = {1500, 40, 6, 512};
+    CHECK(receive("Narrow", add_noise(make_sound(with(4, FecType::Ldpc14)), 25), with(4, FecType::Ldpc14)) == PACKETS);
+
+    // The types of LDPC, and blocks of packets that do not follow each other
+    ofdm = usual;
+    for (LdpcType type : {LdpcType::Regular, LdpcType::Irregular, LdpcType::Long}) {
+        CoderSettings each = with(64, FecType::Ldpc23);
+        each.ldpc = type;
+        CHECK(receive("Types", add_noise(make_sound(each), 25), each) == PACKETS);
+        CHECK(packets_per_block(each, ofdm) >= 1);
+    }
+    Transmitter jumping(Waveform::Ofdm, ofdm);
+    Sound jumps;
+    const std::vector<int> order = {5, 6, 7, 0, 1, 7, 0, 3}; // 8 frames: 0 follows 7
+    for (int i : order) {
+        const Sound part = jumping.send({with(16, FecType::Ldpc12), 256, 192, static_cast<uint16_t>(i), 8}, data[static_cast<std::size_t>(i)]);
+        jumps.insert(jumps.end(), part.begin(), part.end());
+    }
+    const Sound last_part = jumping.finish();
+    jumps.insert(jumps.end(), last_part.begin(), last_part.end());
+    jumps.resize(jumps.size() + 3000);
+    std::vector<int> found;
+    OfdmReceiver jump_receiver(ofdm);
+    for (const ReceivedPacket& packet : jump_receiver.process(jumps)) {
+        if (packet.intact && packet.data == data[packet.header.frame_index]) found.push_back(packet.header.frame_index);
+    }
+    CHECK(found == order && jump_receiver.get_training_count() == 3);
+
+    // LDPC 1/4: the noise is as loud as the signal
+    ofdm = OfdmSettings();
+    CHECK(receive("Loud noise", add_noise(make_sound(with(4, FecType::Ldpc14)), 0.5), with(4, FecType::Ldpc14)) >= PACKETS - 2);
+
+    // An echo that changes slowly, as when somebody moves: RX needs the second decoding
+    const CoderSettings moving = with(16, FecType::Ldpc12);
+    const Sound still = make_sound(moving);
+    Sound moved = still;
+    const Sound echo = change_speed(still, 1.00003); // 1 cm per second
+    for (std::size_t i = 400; i < moved.size() && i - 400 < echo.size(); i++) moved[i] += 0.7f * echo[i - 400];
+    moved = add_noise(moved, 22);
+    OfdmReceiver second(ofdm);
+    int intact = 0;
+    int second_tries = 0;
+    for (const ReceivedPacket& packet : second.process(moved)) {
+        intact += packet.intact;
+        second_tries += packet.second_try;
+        CHECK(!packet.intact || packet.data == data[packet.header.frame_index]);
+    }
+    std::printf("Moving echo: %d of %d, %d with a second try\n", intact, PACKETS, second_tries);
+    CHECK(intact == PACKETS && second_tries >= PACKETS / 4);
+    ofdm = usual;
+
     // TX stops in the middle of a block and starts another one, with the same settings or others
     for (const CoderSettings& second : {with(16, FecType::Ldpc12), with(64, FecType::Ldpc12)}) {
         for (double seconds : {1.0, 2.0, 3.0, 3.8}) {
@@ -287,7 +343,7 @@ int main() {
     // How long the packets waiting for a full block will last
     Transmitter waiting(Waveform::Ofdm, ofdm);
     CHECK(waiting.waiting_time() == 0);
-    CHECK(waiting.send(make_symbols({with(16, FecType::Ldpc12), 256, 192, 0, 0}, data[0]), 16).empty());
+    CHECK(waiting.send({with(16, FecType::Ldpc12), 256, 192}, data[0]).empty());
     CHECK(waiting.waiting_time() > 0 && waiting.waiting_time() < ofdm.block_time());
     waiting.finish();
     CHECK(waiting.waiting_time() == 0);

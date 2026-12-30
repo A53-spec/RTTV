@@ -4,7 +4,6 @@
 #include <bit>
 #include <cmath>
 #include <limits>
-#include <random>
 #include <stdexcept>
 
 static constexpr std::size_t MAX_ITERATIONS = 50;
@@ -43,7 +42,7 @@ static std::vector<std::size_t> gauss_jordan(Matrix<uint8_t>& A) {
 
 LDPC::LDPC(std::size_t new_n_code, std::size_t d_v, std::size_t d_c) : LDPC(make_H(new_n_code, d_v, d_c)) {}
 
-LDPC::LDPC(const Matrix<uint8_t>& H) : n_code(H.get_cols()), n_checks(H.get_rows()) {
+LDPC::LDPC(const Matrix<uint8_t>& H) : n_code(H.get_cols()), n_checks(H.get_rows()), scale(MIN_SUM_SCALE) {
 	if (n_checks == 0 || n_code <= n_checks) {
 		throw std::invalid_argument("LDPC: H must have more columns than rows");
 	}
@@ -94,60 +93,64 @@ LDPC::LDPC(const Matrix<uint8_t>& H) : n_code(H.get_cols()), n_checks(H.get_rows
 }
 
 /**
- * @brief Build H one bit after the other (PEG algorithm).
+ * @brief Connect new bits to the checks, one bit after the other (PEG algorithm).
  *
  * Belief propagation is bad when there are short loops between the bits and the
  * checks: a message comes back quickly and a bit believes itself. So each bit is
  * connected to the checks that are the furthest from it.
+ *
+ * @param d_v Number of checks for each new bit.
+ * @param max_steps Do not look further: longer loops do no harm, and it is much faster.
  */
-Matrix<uint8_t> LDPC::make_H(std::size_t n_code, std::size_t d_v, std::size_t d_c) {
-	if (d_v < 2 || d_c <= d_v || n_code == 0 || n_code * d_v % d_c != 0 || n_code * d_v / d_c < d_v) {
-		throw std::invalid_argument("LDPC: needs 2 <= d_v < d_c, and d_c must divide n_code * d_v");
-	}
+void LDPC::Graph::add_bits(std::size_t count, std::size_t d_v, uint32_t max_steps) {
+	const std::size_t n_checks = bits_of.size();
+	const uint32_t far = std::numeric_limits<uint32_t>::max();
+	std::vector<uint32_t> distance(n_checks);
+	std::vector<bool> seen(checks_of.size() + count, false);
+	std::vector<uint32_t> all_seen, bits, next_bits, best;
 
-	const std::size_t n_checks = n_code * d_v / d_c;
-	const std::size_t far = std::numeric_limits<std::size_t>::max();
-	Matrix<uint8_t> H(n_checks, n_code);
+	for (std::size_t i = 0; i < count; i++) {
+		const uint32_t bit = static_cast<uint32_t>(checks_of.size());
+		checks_of.emplace_back();
 
-	std::vector<std::vector<std::size_t>> bits_of(n_checks); // for each check
-	std::vector<std::vector<std::size_t>> checks_of(n_code); // for each bit
-	std::minstd_rand random(1); // gives the same numbers on every computer
-
-	for (std::size_t bit = 0; bit < n_code; bit++) {
 		for (std::size_t edge = 0; edge < d_v; edge++) {
 			// Distance from this bit to each check, following the connections
-			std::vector<std::size_t> distance(n_checks, far);
-			std::vector<bool> seen(n_code, false);
-			std::vector<std::size_t> bits = {bit};
+			std::fill(distance.begin(), distance.end(), far);
+			for (uint32_t b : all_seen) {
+				seen[b] = false;
+			}
 			seen[bit] = true;
+			bits = {bit};
+			all_seen = {bit};
 
-			for (std::size_t step = 0; !bits.empty(); step++) {
-				std::vector<std::size_t> next_bits;
-				for (std::size_t b : bits) {
-					for (std::size_t check : checks_of[b]) {
+			for (uint32_t step = 0; !bits.empty() && step < max_steps; step++) {
+				next_bits.clear();
+				for (uint32_t b : bits) {
+					for (uint32_t check : checks_of[b]) {
 						if (distance[check] != far) {
 							continue;
 						}
 						distance[check] = step;
-						for (std::size_t next : bits_of[check]) {
+						for (uint32_t next : bits_of[check]) {
 							if (!seen[next]) {
 								seen[next] = true;
 								next_bits.push_back(next);
+								all_seen.push_back(next);
 							}
 						}
 					}
 				}
-				bits = std::move(next_bits);
+				std::swap(bits, next_bits);
 			}
 
 			// Furthest check, then the one with the fewest bits, then a random one
-			std::vector<std::size_t> best;
-			for (std::size_t check = 0; check < n_checks; check++) {
+			best.clear();
+			for (uint32_t check = 0; check < n_checks; check++) {
 				if (distance[check] == 0) {
 					continue; // already connected
 				}
 				if (!best.empty()) {
-					const std::size_t other = best.front();
+					const uint32_t other = best.front();
 					const bool same_distance = distance[check] == distance[other];
 					const bool better = distance[check] > distance[other]
 						|| (same_distance && bits_of[check].size() < bits_of[other].size());
@@ -161,13 +164,65 @@ Matrix<uint8_t> LDPC::make_H(std::size_t n_code, std::size_t d_v, std::size_t d_
 				best.push_back(check);
 			}
 
-			const std::size_t check = best[random() % best.size()];
-			H.set(check, bit, 1);
+			const uint32_t check = best[random() % best.size()];
 			bits_of[check].push_back(bit);
 			checks_of[bit].push_back(check);
 		}
 	}
+}
+
+Matrix<uint8_t> LDPC::make_H(std::size_t n_code, std::size_t d_v, std::size_t d_c) {
+	if (d_v < 2 || d_c <= d_v || n_code == 0 || n_code * d_v % d_c != 0 || n_code * d_v / d_c < d_v) {
+		throw std::invalid_argument("LDPC: needs 2 <= d_v < d_c, and d_c must divide n_code * d_v");
+	}
+
+	const std::size_t n_checks = n_code * d_v / d_c;
+	Graph graph(n_checks);
+	graph.add_bits(n_code, d_v, std::numeric_limits<uint32_t>::max());
+
+	Matrix<uint8_t> H(n_checks, n_code);
+	for (std::size_t check = 0; check < n_checks; check++) {
+		for (uint32_t bit : graph.bits_of[check]) {
+			H.set(check, bit, 1);
+		}
+	}
 	return H;
+}
+
+/**
+ * Each check has the parity bit of the same number, and the one before it:
+ *
+ *     parity[i] = parity[i - 1] XOR the data bits of check i
+ *
+ * So the parity bits are computed one after the other, without a big matrix.
+ */
+LDPC::LDPC(const Irregular& shape) : n_code(shape.data + shape.checks), n_checks(shape.checks), chained(true), scale(shape.scale) {
+	if (shape.strong > shape.data || shape.data == 0 || shape.checks < 3 || shape.strong_checks >= shape.checks) {
+		throw std::invalid_argument("LDPC: this irregular shape is not possible");
+	}
+
+	// The parity bits first: PEG must know their loops. Then the bits with few checks, they
+	// are the ones that need long loops
+	Graph graph(n_checks);
+	for (uint32_t i = 0; i < n_checks; i++) {
+		graph.checks_of.push_back({i});
+		graph.bits_of[i].push_back(i);
+		if (i + 1 < n_checks) {
+			graph.checks_of[i].push_back(i + 1);
+			graph.bits_of[i + 1].push_back(i);
+		}
+	}
+	graph.add_bits(shape.data - shape.strong, 3, 3);
+	graph.add_bits(shape.strong, shape.strong_checks, 3);
+
+	// In the block, the data is before the parity
+	check_start.push_back(0);
+	for (const std::vector<uint32_t>& bits : graph.bits_of) {
+		for (uint32_t bit : bits) {
+			check_bits.push_back(static_cast<uint32_t>(bit < n_checks ? bit + shape.data : bit - n_checks));
+		}
+		check_start.push_back(check_bits.size());
+	}
 }
 
 Frame LDPC::encode(const Frame& to_encode) const {
@@ -191,6 +246,22 @@ Frame LDPC::encode(const Frame& to_encode) const {
 				data[i / 64] |= uint64_t{1} << (i % 64);
 				write_one(start + i);
 			}
+		}
+
+		if (chained) {
+			bool parity = false;
+			for (std::size_t check = 0; check < n_checks; check++) {
+				for (std::size_t e = check_start[check]; e < check_start[check + 1]; e++) {
+					const std::size_t bit = check_bits[e];
+					if (bit < data_bits()) {
+						parity ^= data[bit / 64] >> (bit % 64) & 1;
+					}
+				}
+				if (parity) {
+					write_one(start + data_bits() + check);
+				}
+			}
+			continue;
 		}
 
 		// Parity bits, 64 data bits at a time
@@ -259,7 +330,7 @@ void LDPC::decode_block(std::vector<float>& soft_bits) const {
 
 			for (std::size_t e = begin; e < end; e++) {
 				float& bit = soft_bits[check_bits[e]];
-				const float size = MIN_SUM_SCALE * (e == smallest_edge ? second : smallest);
+				const float size = scale * (e == smallest_edge ? second : smallest);
 
 				messages[e] = sum != (bit < 0.0f) ? -size : size;
 				bit += messages[e];

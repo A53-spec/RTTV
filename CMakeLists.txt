@@ -56,6 +56,10 @@ target_link_libraries(core PUBLIC imgui Threads::Threads ${CMAKE_DL_LIBS})
 add_executable(rttv src/main.cpp)
 target_link_libraries(rttv PRIVATE core)
 
+# Draws the errors of each mode against the noise
+add_executable(rttv_performance tools/performance.cpp)
+target_link_libraries(rttv_performance PRIVATE core)
+
 # One test program per .cpp file in test/
 enable_testing()
 add_custom_target(tests) # builds every test

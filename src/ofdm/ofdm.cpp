@@ -19,8 +19,8 @@ double OfdmSettings::spacing() const { return static_cast<double>(OfdmPlan::RATE
 double OfdmSettings::bandwidth() const { return static_cast<double>(carriers) * spacing(); }
 
 std::size_t OfdmSettings::block_symbols() const {
-    // About 4 seconds, with enough room for the longest packet (QPSK, LDPC 1/2)
-    const std::size_t longest = 1800;
+    // About 4 seconds, with enough room for the longest packet (QPSK, LDPC 1/4)
+    const std::size_t longest = 3600;
     const std::size_t data_carriers = carriers - pilots;
     return std::max({24000 / (fft_size + fft_size / 4), std::size_t{8}, (longest + data_carriers - 1) / data_carriers});
 }

@@ -19,7 +19,7 @@ int main() {
     // Every combination gives the data back
     for (unsigned int order : {4, 16, 64, 256, 1024, 4096}) {
         for (InterleaverType type : {InterleaverType::None, InterleaverType::Block, InterleaverType::Random}) {
-            for (int i = 0; i < 8; i++) {
+            for (int i = 0; i < 2 * FEC_COUNT; i++) {
                 const bool scrambler = i % 2;
                 const FecType fec = static_cast<FecType>(i / 2);
                 FrameCoder tx({order, type, scrambler, fec});
@@ -53,11 +53,12 @@ int main() {
     CHECK(FrameCoder({.qam_order = 4, .fec = FecType::Ldpc12}).count_symbols(192) == 384 * 4);
 
     // Some symbols are lost: only the error correction gives the data back
-    for (FecType fec : {FecType::None, FecType::Conv34, FecType::Ldpc34, FecType::Ldpc12}) {
+    for (int i = 0; i < FEC_COUNT; i++) {
+        const FecType fec = static_cast<FecType>(i);
         FrameCoder coder({4, InterleaverType::Random, true, fec});
         const Frames sent_data = random_frames(3, 192);
         IQ symbols = coder.encode(sent_data);
-        for (std::size_t i = 0; i < symbols.getsize(); i += 40) symbols.set_iq(i, 0, 0);
+        for (std::size_t k = 0; k < symbols.getsize(); k += 40) symbols.set_iq(k, 0, 0);
         CHECK((coder.decode(symbols, 3, 192) == sent_data) == (fec != FecType::None));
     }
 

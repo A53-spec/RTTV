@@ -13,18 +13,13 @@
  * - The prefix repeats the end of each OFDM symbol: echoes shorter than it do no harm.
  * - Pilots are known values in each OFDM symbol, to follow the speed of the sound cards.
  *
- * A block is a training and the OFDM symbols that follow it. The values of its packets are
- * mixed in the whole block: a short noise damages all of them a little, instead of destroying
+ * A block is a training and the OFDM symbols that follow it. It holds one header, sent several
+ * times, then its packets. All their values are mixed in the whole block: a short noise damages all of them a little, instead of destroying
  * a few. So the packets are only known at the end of the block.
  */
 
-// The header is sent several times before long data: without it, a packet that is still readable
-// would be lost. data_symbols: count of values after the header
-constexpr std::size_t header_copies(std::size_t data_symbols) {
-    if (data_symbols >= 1000) return 3;
-    return data_symbols >= 380 ? 2 : 1;
-}
-static constexpr std::size_t MAX_HEADER_COPIES = 3;
+// Without the header, the whole block is lost: with 6 copies, it is always easier to read than the packets
+static constexpr std::size_t HEADER_COPIES = 6;
 
 /**
  * @brief What can be changed. TX and RX must use the same values.

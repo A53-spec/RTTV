@@ -43,9 +43,33 @@ class OfdmReceiver {
         Samples read_carriers(std::size_t position) const;
         std::size_t next_symbol_end() const;
         void read_symbol(std::size_t symbol);
-        void reorder_block();
-        std::optional<PacketHeader> read_header_copies(std::size_t start) const;
+        // Packets coded together, see make_groups()
+        struct Group {
+            PacketHeader header;     // of the first packet
+            std::size_t packets = 0;
+            std::size_t start = 0;   // place of the first value in the block
+            std::size_t symbols = 0;
+            std::vector<ReceivedPacket> received;
+
+            bool intact() const;
+        };
+
+        void order_values(const std::vector<float>& symbol_trust);
+        std::optional<PacketHeader> read_block_header() const;
+        std::vector<Group> find_groups(const PacketHeader& header) const; // empty if they are too long for the block
+        void decode_groups(std::vector<Group>& groups) const;             // only the ones not intact yet
         std::vector<ReceivedPacket> decode_block();
+
+        // Second decoding, see decode_block()
+        std::vector<Samples> known_values(const std::vector<Group>& groups) const;
+        struct Guesses {
+            std::vector<Samples> values;            // for each carrier of each OFDM symbol
+            std::vector<std::vector<float>> trust;  // from 0 to 1. Empty: do not use them
+        };
+        Guesses guess_values(const std::vector<Samples>& known, const Modulation& modulation) const;
+        Samples smooth(const Samples& carriers) const;
+        std::vector<Samples> measure_channel(const std::vector<Samples>& known, const Guesses& guesses, std::size_t terms, int part) const;
+        void improve_values(const std::vector<Samples>& known, const Guesses& guesses);
 
         OfdmPlan plan;
         Samples expected;                 // samples of the training, energy of 1
@@ -69,7 +93,9 @@ class OfdmReceiver {
         float angle = 0, angle_speed = 0; // of all the carriers, in radians
         float slope = 0, slope_speed = 0; // difference between two carriers
 
-        // Values received, with how much they can be trusted
+        std::vector<Samples> received;    // all the carriers of each OFDM symbol, without the channel
+
+        // Data values in the order of the packets, with how much they can be trusted
         std::vector<std::complex<float>> values;
         std::vector<float> weights;
         std::vector<float> errors;        // of the pilots, for each OFDM symbol

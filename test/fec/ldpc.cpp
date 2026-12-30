@@ -67,6 +67,29 @@ int main() {
     test_code(fast, 256, 0.53f);
     test_code(strong, 384, 0.68f);
 
+    // The other rates, from the strongest to the fastest
+    test_code(LDPC(6144, 3, 4), 768, 1.17f);
+    test_code(LDPC(3840, 3, 5), 480, 0.92f);
+    test_code(LDPC(2304, 3, 9), 288, 0.65f);
+    test_code(LDPC(1920, 3, 15), 240, 0.52f);
+    test_code(LDPC(1728, 3, 27), 216, 0.44f);
+
+    // Irregular codes: they repair more noise than the regular ones
+    test_code(LDPC(LDPC::Irregular{1536, 1536, 460, 9}), 384, 0.72f);
+    test_code(LDPC(LDPC::Irregular{1536, 4608, 506, 12, 0.95f}), 768, 1.24f);
+    test_code(LDPC(LDPC::Irregular{1536, 192, 230, 8}), 216, 0.45f);
+    const LDPC long_code(LDPC::Irregular{6144, 6144, 1843, 9});
+    int right = 0;
+    for (int i = 0; i < 20; i++) {
+        const Frame frame = random_frame(768);
+        right += long_code.decode(receive(long_code.encode(frame), 0.87f)) == frame;
+    }
+    std::printf("%d of 20 long blocks repaired\n", right);
+    CHECK(right >= 18);
+    bool refused = false;
+    try { LDPC(LDPC::Irregular{100, 100, 200, 9}); } catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused);
+
     // TX and RX can be two programs: the same numbers give the same code
     const Frame data = random_frame(192);
     CHECK(LDPC(2048, 3, 12).encode(data) == fast.encode(data));

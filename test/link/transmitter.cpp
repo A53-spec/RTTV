@@ -23,7 +23,7 @@ int main() {
                 bool full = false; // OFDM gives a sound when it has enough packets for a block
                 while (count < 20 || !full) {
                     data.fill_random();
-                    const std::size_t size = transmitter.send(make_symbols({.settings = settings}, data), order).size();
+                    const std::size_t size = transmitter.send({.settings = settings, .frame_index = static_cast<uint16_t>(count)}, data).size();
                     full = size > 0;
                     samples += size;
                     count++;
@@ -32,7 +32,7 @@ int main() {
                 CHECK(std::abs(time / packet_time(waveform, settings, ofdm) - 1) < 0.02);
 
                 // The end is given once
-                transmitter.send(make_symbols({.settings = settings}, data), order);
+                transmitter.send({.settings = settings}, data);
                 CHECK(!transmitter.finish().empty());
                 CHECK(transmitter.finish().empty());
             }

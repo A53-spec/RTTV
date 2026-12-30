@@ -1,6 +1,5 @@
 #include "ofdm/ofdm_transmitter.hpp"
 
-#include "link/packet.hpp"
 #include "signal/fft.hpp"
 
 #include <algorithm>
@@ -24,6 +23,15 @@ static float get_level(unsigned int qam_order) {
 // Longest move of a value, compared to half the distance between two points
 static const float MAX_MOVE = 0.35f;
 
+std::size_t packets_per_block(const CoderSettings& settings, const OfdmSettings& ofdm) {
+    const std::size_t room = ofdm.block_symbols() * (ofdm.carriers - ofdm.pilots) - HEADER_COPIES * HEADER_SYMBOLS;
+
+    // A group of 4 packets is never longer than 4 packets alone, so start from this
+    std::size_t packets = std::clamp<std::size_t>(room / count_symbols(settings, 1), 1, MAX_PACKETS);
+    while (packets < MAX_PACKETS && count_symbols(settings, packets + 1) <= room) packets++;
+    return packets;
+}
+
 OfdmTransmitter::OfdmTransmitter(const OfdmSettings& settings) : plan(settings) {}
 
 OfdmPlan::Samples OfdmTransmitter::to_samples(const Samples& carriers) const {
@@ -32,7 +40,7 @@ OfdmPlan::Samples OfdmTransmitter::to_samples(const Samples& carriers) const {
     inverse_fft(data);
 
     // Same average power for any number of carriers
-    const float level = get_level(order);
+    const float level = get_level(header.settings.qam_order);
     for (auto& value : data) value *= level * static_cast<float>(data.size()) / std::sqrt(static_cast<float>(plan.settings.carriers));
     return data;
 }
@@ -67,8 +75,8 @@ void OfdmTransmitter::add_training() {
  * moves is enough to remove a peak. RX has nothing to do.
  */
 void OfdmTransmitter::lower_peaks(Samples& carriers) const {
-    const float limit = 0.95f * MAX_SOUND / (get_level(order) * std::numbers::sqrt2_v<float>);
-    const float max_move = MAX_MOVE * std::sqrt(1.5f / static_cast<float>(order - 1));
+    const float limit = 0.95f * MAX_SOUND / (get_level(header.settings.qam_order) * std::numbers::sqrt2_v<float>);
+    const float max_move = MAX_MOVE * std::sqrt(1.5f / static_cast<float>(header.settings.qam_order - 1));
     const std::size_t count = plan.settings.carriers;
     const std::size_t size = 2 * plan.settings.fft_size;
     const float scale = static_cast<float>(size) / std::sqrt(static_cast<float>(count));
@@ -105,15 +113,31 @@ void OfdmTransmitter::add_block() {
     add_training();
     const std::size_t count = plan.data_carriers.size();
 
-    // Complete the block with values that mean nothing
-    for (std::size_t i = waiting.size(); i < plan.block_order.size(); i++) waiting.push_back(plan.random_sign(i / count, i % count));
+    // One header for all the packets
+    header.packets = static_cast<uint8_t>(waiting.size());
+    const IQ header_symbols = make_header_symbols(header);
+    std::vector<std::complex<float>> values;
+    auto add = [&](const IQ& part) {
+        for (std::size_t i = 0; i < part.getsize(); i++) values.push_back(part.get_iq(i));
+    };
+    for (std::size_t copy = 0; copy < HEADER_COPIES; copy++) add(header_symbols);
 
-    std::vector<Samples> symbols(plan.block_symbols, Samples(plan.settings.carriers));
-    for (std::size_t i = 0; i < waiting.size(); i++) {
-        const std::size_t place = plan.block_order[i];
-        symbols[place / count][plan.data_carriers[place % count]] = waiting[i];
+    auto packet = waiting.begin();
+    for (std::size_t group : make_groups(header.settings, waiting.size())) {
+        const auto end = packet + static_cast<std::ptrdiff_t>(group);
+        add(make_symbols(header.settings, Frames(packet, end)));
+        packet = end;
     }
     waiting.clear();
+
+    // Complete the block with values that mean nothing
+    for (std::size_t i = values.size(); i < plan.block_order.size(); i++) values.push_back(plan.random_sign(i / count, i % count));
+
+    std::vector<Samples> symbols(plan.block_symbols, Samples(plan.settings.carriers));
+    for (std::size_t i = 0; i < values.size(); i++) {
+        const std::size_t place = plan.block_order[i];
+        symbols[place / count][plan.data_carriers[place % count]] = values[i];
+    }
 
     for (std::size_t symbol = 0; symbol < symbols.size(); symbol++) {
         for (std::size_t i = 0; i < plan.settings.carriers; i++) {
@@ -124,25 +148,19 @@ void OfdmTransmitter::add_block() {
     }
 }
 
-std::vector<float> OfdmTransmitter::send(const IQ& packet, unsigned int qam_order) {
-    const std::size_t copies = header_copies(packet.getsize() - HEADER_SYMBOLS);
-    const std::size_t size = (copies - 1) * HEADER_SYMBOLS + packet.getsize();
-
-    // All the packets of a block have the same modulation
+std::vector<float> OfdmTransmitter::send(const PacketHeader& new_header, const Frame& data) {
     std::vector<float> sound;
-    if (!waiting.empty() && (qam_order != order || waiting.size() + size > plan.block_order.size())) {
+    if (!waiting.empty() && new_header != next_header(header, waiting.size())) {
         add_block();
         sound = take_sound();
     }
-    order = qam_order;
-
-    for (std::size_t copy = 1; copy < copies; copy++) {
-        for (std::size_t i = 0; i < HEADER_SYMBOLS; i++) waiting.push_back(packet.get_iq(i));
+    if (waiting.empty()) {
+        if (new_header.settings != header.settings || capacity == 1) capacity = packets_per_block(new_header.settings, plan.settings);
+        header = new_header;
     }
-    for (std::size_t i = 0; i < packet.getsize(); i++) waiting.push_back(packet.get_iq(i));
+    waiting.push_back(data);
 
-    // Do not wait for the next packet when there is no room for it
-    if (waiting.size() + size > plan.block_order.size()) {
+    if (waiting.size() >= capacity) {
         add_block();
         const std::vector<float> block = take_sound();
         sound.insert(sound.end(), block.begin(), block.end());
@@ -151,7 +169,7 @@ std::vector<float> OfdmTransmitter::send(const IQ& packet, unsigned int qam_orde
 }
 
 double OfdmTransmitter::waiting_time() const {
-    return plan.settings.block_time() * static_cast<double>(waiting.size()) / static_cast<double>(plan.block_order.size());
+    return plan.settings.block_time() * static_cast<double>(waiting.size()) / static_cast<double>(capacity);
 }
 
 std::vector<float> OfdmTransmitter::finish() {

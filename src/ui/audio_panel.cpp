@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <numbers>
 
-static const std::size_t PLAY_AHEAD = AudioDevice::SAMPLE_RATE / 10; // 0.1 s, so a slow refresh is not heard
+static const std::size_t PLAY_AHEAD = AudioDevice::SAMPLE_RATE * 3 / 10; // 0.3 s, so a slow refresh is not heard
 static const std::size_t END_DELAY = AudioDevice::SAMPLE_RATE / 2;   // the sound card also has its own buffer
 static const double TONE = 1000;                                     // Hz
 

@@ -24,7 +24,7 @@ static std::vector<float> make_sound(CoderSettings settings) {
     std::vector<float> sound(1234);
 
     for (int i = 0; i < PACKETS; i++) {
-        const IQ symbols = make_packet({settings, 256, 192, static_cast<uint16_t>(i), 0}, data[static_cast<std::size_t>(i)]);
+        const IQ symbols = make_packet({settings, 256, 192, static_cast<uint16_t>(i)}, data[static_cast<std::size_t>(i)]);
         const auto part = upconverter.convert(shaper.shape(symbols), symbols.getsize() * PulseShaper::SAMPLES_PER_SYMBOL);
         sound.insert(sound.end(), part.begin(), part.end());
     }
@@ -92,13 +92,20 @@ int main() {
     // Known checksum, and the header
     const Frame digits(std::vector<uint8_t>{'1', '2', '3', '4', '5', '6', '7', '8', '9'});
     CHECK(crc16(digits.data(), 9) == 0x29B1);
-    const PacketHeader header = {{4096, InterleaverType::Random, false, FecType::Ldpc12}, 640, 480, 12345, 0xABCD, DataType::Video};
+    const PacketHeader header = {{4096, InterleaverType::Random, false, FecType::Ldpc12}, 640, 480, 12345, 54321, DataType::Video, 200};
     Frame bytes = write_header(header);
     const auto copy = read_header(bytes);
     CHECK(copy && copy->settings.qam_order == 4096 && copy->settings.interleaver == InterleaverType::Random && !copy->settings.scrambler
           && copy->settings.fec == FecType::Ldpc12);
-    CHECK(copy && copy->width == 640 && copy->height == 480 && copy->frame_index == 12345 && copy->data_crc == 0xABCD && copy->type == DataType::Video);
+    CHECK(copy && copy->width == 640 && copy->height == 480 && copy->frame_index == 12345 && copy->frame_count == 54321 && copy->type == DataType::Video && copy->packets == 200 && *copy == header);
     CHECK(read_header(write_header({}))->type == DataType::Pixels);
+    for (unsigned int order : {4, 4096}) {
+        for (int i = 0; i < FEC_COUNT; i++) {
+            const auto read = read_header(write_header({{order, InterleaverType::Random, true, static_cast<FecType>(i)}}));
+            CHECK(read && read->settings.qam_order == order && read->settings.fec == static_cast<FecType>(i) && read->settings.scrambler);
+        }
+    }
+    CHECK(!read_header(write_header({{4, InterleaverType::None, true, static_cast<FecType>(FEC_COUNT)}})));
     bytes.setbit(5, 3, !bytes.getbit(5, 3));
     CHECK(!read_header(bytes));
     CHECK(!read_header(Frame(3)));

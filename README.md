@@ -63,7 +63,7 @@ To send an image or a video with sound:
 
 | Choice | Sound | Speed (LDPC 3/4) | Use it when |
 | --- | --- | --- | --- |
-| OFDM | 3 kHz wide, where you want | 2.3 (QPSK) to 12 kbit/s (4096-QAM) | You use a speaker and a microphone, or a radio |
+| OFDM | 3 kHz wide, where you want | 2.6 (QPSK) to 16 kbit/s (4096-QAM) | You use a speaker and a microphone, or a radio |
 | Single carrier | 2.5 to 17.5 kHz | 15 (QPSK) to 50 kbit/s (4096-QAM) | You use a cable |
 
 The OFDM settings are at the top of the window. TX and RX **must use the same values**, RX cannot
@@ -92,9 +92,25 @@ packet is only a small hole, filled the next time the image is sent with **Repea
 | Choice | Use it when |
 | --- | --- |
 | None | The signal is very clean (cable) |
+| LDPC 8/9 or 4/5 | The signal is good, and you want more speed |
 | Convolutional 3/4 | Same speed as LDPC 3/4, repairs a bit less |
-| LDPC 3/4 | Most of the time |
+| LDPC 3/4 or 2/3 | Most of the time |
 | LDPC 1/2 | There is a lot of noise. Slower |
+| LDPC 2/5 or 1/4 | Almost nothing arrives with the others. Very slow, best with OFDM and QPSK |
+
+LDPC 3/4 means that 3 bits out of 4 are data. The other ones are there to repair the errors.
+
+**LDPC type** changes how much noise the same LDPC can repair, at the same speed:
+
+| Choice | Use it when |
+| --- | --- |
+| Regular | To compare: every bit is in 3 checks |
+| Irregular | Most of the time. Some bits are in more checks, and help to repair the others |
+| Irregular, 4 packets | Nothing moves. Longer blocks repair a bit more noise, but 4 packets are lost together. Only with OFDM |
+
+With OFDM, RX decodes a damaged block a second time. The repaired packets, the headers and the pilots
+show exactly what the room did to the sound, so RX measures it again and tries the other packets again. This helps
+the most when something moves slowly. RX shows how many packets were saved.
 
 RX finds the modulation and the other settings by itself. **Save** writes the received image as
 a PNG file. Nothing is played or recorded before
@@ -102,6 +118,30 @@ you press these buttons.
 
 Start with QPSK and a cable between the output and the input. Turn off the noise reduction and
 the echo cancellation of the microphone in the system settings: they damage the signal.
+
+## Performance graph
+
+A second small program shows how good the error correction is:
+
+```sh
+./build/rttv_performance
+```
+
+It sends random packets through each code, adds noise, and counts what is left:
+
+- **BER** (bit error rate): part of the bits that are wrong.
+- **FER** (frame error rate): part of the packets that are lost. One wrong bit is enough to lose a packet.
+- **Eb/N0**: energy of each bit of data / noise, in dB. More to the right = less noise. A strong code
+  sends more bits, so each one has less energy: the comparison is fair.
+- **Dashed lines**: Shannon limit with this QAM. A perfect code with very long blocks would work just to the right of it.
+
+The closer a curve is to its dashed line, the better the code. You can compare the error corrections,
+the LDPC types or the modulations. **Save CSV** writes the numbers in `performance.csv`, in the current folder.
+
+Points with fewer than 5 lost packets are not drawn: they are only luck. With a slower precision, rarer
+errors can be seen.
+
+Only the coding is measured, with pure noise. A real room also has echoes and movement.
 
 ## Run the tests
 

@@ -20,6 +20,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,7 +34,12 @@ static const double RATE_TIME = 3;              // seconds used to measure the s
 
 static const char* WAVEFORM_NAMES[] = {"Single carrier, 15 kHz", "OFDM"}; // same order as Waveform
 static const char* INTERLEAVER_NAMES[] = {"None", "Block", "Random"}; // same order as InterleaverType
-static const char* FEC_NAMES[] = {"None", "Convolutional 3/4", "LDPC 3/4", "LDPC 1/2"}; // same order as FecType
+static const char* FEC_NAMES[FEC_COUNT] = {"None", "Convolutional 3/4", "LDPC 3/4", "LDPC 1/2", "LDPC 1/4",
+                                           "LDPC 2/5", "LDPC 2/3", "LDPC 4/5", "LDPC 8/9"}; // same order as FecType
+static const char* LDPC_NAMES[] = {"Regular", "Irregular", "Irregular, 4 packets"}; // same order as LdpcType
+// In the menu: from the fastest to the strongest
+static const FecType FEC_MENU[FEC_COUNT] = {FecType::None, FecType::Ldpc89, FecType::Ldpc45, FecType::Conv34, FecType::Ldpc34,
+                                            FecType::Ldpc23, FecType::Ldpc12, FecType::Ldpc25, FecType::Ldpc14};
 
 static const char* TYPE_NAMES[] = {"", ", compressed", ", video"}; // same order as DataType
 
@@ -90,6 +96,7 @@ struct Side {
 };
 
 struct App {
+    std::vector<std::future<void>> building; // the error corrections
     AudioPanel audio;
     Side tx;
     Side rx;
@@ -132,6 +139,7 @@ struct App {
     QAM rx_modulation{4};
     std::size_t packets = 0;
     std::size_t damaged = 0;
+    std::size_t second_tries = 0; // packets saved by the second decoding
     float quality = 0;        // dB
     float repaired = 0;       // part of the bits, in the last intact packet
     double last_packet = 0;   // time, in seconds
@@ -140,8 +148,13 @@ struct App {
     bool save_failed = false;
 
     App() {
-        get_fec(FecType::Ldpc34); // build them now, not in the middle of an image
-        get_fec(FecType::Ldpc12);
+        // Build them now, not in the middle of an image. The longest ones take about a second
+        for (FecType type : FEC_MENU) {
+            building.push_back(std::async(std::launch::async, [type] {
+                for (std::size_t packets : {4, 2, 1}) get_fec(type, LdpcType::Long, packets);
+                get_fec(type, LdpcType::Regular);
+            }));
+        }
         set_image(test_image());
         rx.image = Image(tx.image.width, tx.image.height); // black until something is received
         clear_rx();
@@ -342,11 +355,10 @@ struct App {
         if (!video_file.empty()) type = DataType::Video;
 
         const PacketHeader header = {settings, static_cast<uint16_t>(tx.image.width), static_cast<uint16_t>(tx.image.height),
-                                     static_cast<uint16_t>(index), 0, type};
-        const IQ symbols = make_symbols(header, data);
-        const std::vector<float> sound = output.send(symbols, settings.qam_order);
+                                     static_cast<uint16_t>(index), static_cast<uint16_t>(video_file.empty() ? frames.size() : 0), type};
+        const std::vector<float> sound = output.send(header, data);
 
-        tx.add_points(symbols.slice(HEADER_SYMBOLS, symbols.getsize() - HEADER_SYMBOLS));
+        tx.add_points(make_symbols(settings, {data}));
         tx_sound.insert(tx_sound.end(), sound.begin(), sound.end());
         return sound;
     }
@@ -365,6 +377,7 @@ struct App {
         rx_error.clear();
         packets = 0;
         damaged = 0;
+        second_tries = 0;
         repaired = 0;
         intact_times.clear();
         save_message.clear();
@@ -491,6 +504,7 @@ struct App {
             quality = packet.quality;
             last_packet = now;
             packets++;
+            second_tries += packet.second_try;
             if (packet.intact) {
                 intact_times.push_back(last_packet);
                 repaired = packet.repaired;
@@ -538,7 +552,6 @@ static void show_tx_controls(App& app) {
     // Signal
     int order = static_cast<int>(std::find(orders, orders + 6, app.settings.qam_order) - orders);
     int interleaver = static_cast<int>(app.settings.interleaver);
-    int fec = static_cast<int>(app.settings.fec);
     bool changed = false;
 
     ImGui::PushItemWidth(150);
@@ -547,7 +560,24 @@ static void show_tx_controls(App& app) {
     int waveform = static_cast<int>(app.transmitter.get_waveform());
     ImGui::SetNextItemWidth(200);
     const bool new_waveform = ImGui::Combo("Waveform", &waveform, WAVEFORM_NAMES, 2);
-    changed |= ImGui::Combo("Error correction", &fec, FEC_NAMES, 4);
+    if (ImGui::BeginCombo("Error correction", FEC_NAMES[static_cast<int>(app.settings.fec)], ImGuiComboFlags_HeightLargest)) {
+        for (FecType type : FEC_MENU) {
+            if (ImGui::Selectable(FEC_NAMES[static_cast<int>(type)], type == app.settings.fec)) {
+                app.settings.fec = type;
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(280);
+    int ldpc = static_cast<int>(app.settings.ldpc);
+    ImGui::SetNextItemWidth(168);
+    ImGui::BeginDisabled(app.settings.fec == FecType::None || app.settings.fec == FecType::Conv34);
+    if (ImGui::Combo("LDPC type", &ldpc, LDPC_NAMES, 3)) {
+        app.settings.ldpc = static_cast<LdpcType>(ldpc);
+        changed = true;
+    }
+    ImGui::EndDisabled();
     changed |= ImGui::Combo("Interleaver", &interleaver, INTERLEAVER_NAMES, 3);
     ImGui::SameLine(248);
     changed |= ImGui::Checkbox("Scrambler", &app.settings.scrambler);
@@ -555,7 +585,6 @@ static void show_tx_controls(App& app) {
 
     if (changed) {
         app.settings.qam_order = orders[order];
-        app.settings.fec = static_cast<FecType>(fec);
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
         app.refresh_tx();
     }
@@ -605,10 +634,12 @@ static void show_rx_controls(App& app) {
                 settings.qam_order, TYPE_NAMES[static_cast<int>(app.last_header.type)]);
     ImGui::Text("Interleaver:      %s, scrambler: %s", INTERLEAVER_NAMES[static_cast<int>(settings.interleaver)], settings.scrambler ? "on" : "off");
     ImGui::Text("Signal quality:   %.1f dB, speed: %.1f kbit/s", app.quality, app.rx_speed());
-    ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%)", app.packets, app.damaged,
-                100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets));
+    ImGui::Text("Packets received: %zu, with errors: %zu (%.1f %%), saved by a second try: %zu", app.packets, app.damaged,
+                100.0 * static_cast<double>(app.damaged) / static_cast<double>(app.packets), app.second_tries);
     if (settings.fec == FecType::None) ImGui::Text("Error correction: None");
-    else ImGui::Text("Error correction: %s, %.2f %% of the bits repaired", FEC_NAMES[static_cast<int>(settings.fec)], 100 * app.repaired);
+    else if (settings.fec == FecType::Conv34) ImGui::Text("Error correction: %s, %.2f %% of the bits repaired", FEC_NAMES[1], 100 * app.repaired);
+    else ImGui::Text("Error correction: %s %s, %.2f %% of the bits repaired", FEC_NAMES[static_cast<int>(settings.fec)],
+                     LDPC_NAMES[static_cast<int>(settings.ldpc)], 100 * app.repaired);
     if (!app.rx_error.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", app.rx_error.c_str());
     if (!app.save_message.empty()) {
         ImGui::TextColored(app.save_failed ? ImVec4(1, 0.4f, 0.4f, 1) : ImVec4(0.4f, 1, 0.4f, 1), "%s", app.save_message.c_str());
