@@ -40,9 +40,9 @@ int main() {
     CHECK(count_errors(qpsk, 6, 10, 1).bad_bits == count_errors(qpsk, 6, 10, 1).bad_bits);
 
     // Whole curves: the codes are in the right order, and never better than the limit
-    std::vector<CoderSettings> modes = {qpsk};
-    for (LdpcType type : {LdpcType::Regular, LdpcType::Irregular, LdpcType::Long}) modes.push_back({4, InterleaverType::None, true, FecType::Ldpc12, type});
-    Simulation simulation(modes, 1000);
+    std::vector<Mode> modes = {link_mode(qpsk, 1000)};
+    for (LdpcType type : {LdpcType::Regular, LdpcType::Irregular, LdpcType::Long}) modes.push_back(link_mode({4, InterleaverType::None, true, FecType::Ldpc12, type}, 1000));
+    Simulation simulation(modes);
     for (int i = 0; i < 600 && !simulation.finished(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(simulation.finished());
     const std::vector<Curve> curves = simulation.get_curves();
@@ -53,7 +53,13 @@ int main() {
     CHECK(curves[3].needed(0.1) > curves[3].limit);
 
     // Can be stopped at any time
-    { Simulation stopped(modes, 1000000); }
+    { Simulation stopped({link_mode(qpsk, 1000000)}); }
+
+    // Very low rate: much stronger than the codes of the link, for each bit of data
+    const Mode low = low_rate_mode(PROTOGRAPH_1_50, 1000, 100);
+    CHECK(close(low.bits_per_symbol, 0.04, 1e-9));
+    CHECK(low.count(2, 1).bad_packets == 0 && low.count(2, 1).bits == 1000);
+    CHECK(low.count(-3, 1).bad_packets == 1);
 
     if (failures == 0) std::printf("All tests passed\n");
     return failures != 0;

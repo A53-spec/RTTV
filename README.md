@@ -141,6 +141,11 @@ the LDPC types or the modulations. **Save CSV** writes the numbers in `performan
 Points with fewer than 5 lost packets are not drawn: they are only luck. With a slower precision, rarer
 errors can be seen.
 
+**Very low rates (CV-QKD)** is there for fun: LDPC codes that send 50 or 100 bits for each bit of data, and
+still work when the noise is 60 times stronger than the signal. They come from
+[this paper](https://arxiv.org/abs/2107.06242) about quantum key distribution. They are not in the app: one block
+of 1 000 000 bits would take minutes to send by sound. A lost packet is a whole block here, so the measure is slow.
+
 Only the coding is measured, with pure noise. A real room also has echoes and movement.
 
 ## Run the tests

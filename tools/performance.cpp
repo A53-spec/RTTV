@@ -32,6 +32,11 @@ static const char* TYPE_NAMES[] = {"Regular", "Irregular", "Irregular, 4 packets
 static const char* PRECISION_NAMES[] = {"Quick", "Normal", "Slow"};
 static const uint64_t PRECISIONS[] = {2000, 20000, 200000}; // packets for each point
 
+// Very low rates: blocks are much longer, so there are fewer of them
+static const char* BLOCK_NAMES[] = {"200 000 bits", "1 000 000 bits"};
+static const std::size_t BLOCKS[] = {200000, 1000000};
+static const uint64_t LOW_RATE_PRECISIONS[] = {50, 200, 1000};
+
 static const uint64_t MIN_ERRORS = 5; // with fewer bad packets, the point is only luck: not drawn
 
 // Easy to tell apart, also for color-blind people. Gray is for no correction
@@ -45,7 +50,7 @@ static const ImU32 LABEL = IM_COL32(180, 180, 180, 255);
 struct Series {
     std::string name;
     ImU32 color;
-    CoderSettings settings;
+    std::function<Mode()> mode; // building the code takes some time
 };
 
 static ImU32 fade(ImU32 color, int alpha) {
@@ -53,13 +58,14 @@ static ImU32 fade(ImU32 color, int alpha) {
 }
 
 struct App {
-    enum class Compare { Corrections, Types, Modulations };
+    enum class Compare { Corrections, Types, Modulations, LowRates };
 
     int compare = 0;
     int order = 1;
     int fec = 6;       // in FECS
     int ldpc = 1;
     int precision = 1;
+    int block = 0;     // in BLOCKS
 
     std::vector<Series> series; // same order as curves
     std::vector<Curve> curves;
@@ -79,13 +85,13 @@ struct App {
             return;
         }
         restart = false;
-        simulation.reset();
         series.clear();
         curves.clear();
         message.clear();
 
         auto settings = [&](int new_order, int new_fec, int new_ldpc) {
-            return CoderSettings{ORDERS[new_order], InterleaverType::None, true, FECS[new_fec], static_cast<LdpcType>(new_ldpc)};
+            const CoderSettings all = {ORDERS[new_order], InterleaverType::None, true, FECS[new_fec], static_cast<LdpcType>(new_ldpc)};
+            return [all, packets = PRECISIONS[precision]] { return link_mode(all, packets); };
         };
         switch (static_cast<Compare>(compare)) {
             case Compare::Corrections:
@@ -98,11 +104,23 @@ struct App {
             case Compare::Modulations:
                 for (int i = 0; i < IM_ARRAYSIZE(ORDERS); i++) series.push_back({ORDER_NAMES[i], COLORS[i], settings(i, fec, ldpc)});
                 break;
+            case Compare::LowRates: {
+                auto low_rate = [&](const Protograph& protograph, std::size_t rate) {
+                    return [&protograph, copies = BLOCKS[block] / rate, packets = LOW_RATE_PRECISIONS[precision]] { return low_rate_mode(protograph, copies, packets); };
+                };
+                series.push_back({"LDPC 1/50", COLORS[0], low_rate(PROTOGRAPH_1_50, 50)});
+                series.push_back({"LDPC 1/100", COLORS[1], low_rate(PROTOGRAPH_1_100, 100)});
+                break;
+            }
         }
 
-        std::vector<CoderSettings> all;
-        for (const Series& each : series) all.push_back(each.settings);
-        starting = std::async(std::launch::async, [all, packets = PRECISIONS[precision]] { return std::make_unique<Simulation>(all, packets); });
+        // The previous one is also stopped there: it finishes its packets first
+        starting = std::async(std::launch::async, [all = series, previous = std::move(simulation)]() mutable {
+            previous.reset();
+            std::vector<Mode> modes;
+            for (const Series& each : all) modes.push_back(each.mode());
+            return std::make_unique<Simulation>(modes);
+        });
     }
 
     // Called at every refresh
@@ -125,7 +143,7 @@ struct App {
         for (std::size_t i = 0; i < curves.size(); i++) {
             for (const Curve::Point& point : curves[i].points) {
                 if (point.errors.packets == 0) continue;
-                std::fprintf(file, "\"%s\",%u,%.2f,%.3e,%.3e,%llu,%llu,%.2f,%.2f\n", series[i].name.c_str(), curves[i].settings.qam_order, point.eb_n0,
+                std::fprintf(file, "\"%s\",%u,%.2f,%.3e,%.3e,%llu,%llu,%.2f,%.2f\n", series[i].name.c_str(), curves[i].mode.qam_order, point.eb_n0,
                              point.errors.ber(), point.errors.fer(), static_cast<unsigned long long>(point.errors.packets),
                              static_cast<unsigned long long>(point.errors.bad_packets), curves[i].shannon, curves[i].limit);
             }
@@ -147,17 +165,26 @@ static std::vector<const Curve::Point*> visible_points(const Curve& curve) {
     return points;
 }
 
+// Between two vertical lines, in dB
+static double grid_step(double low, double high) {
+    for (double step : {0.1, 0.2, 0.5, 1.0, 2.0}) {
+        if (high - low <= 12 * step) return step;
+    }
+    return 4;
+}
+
 // All the curves need the same scale to be compared
 static std::pair<double, double> find_range(const App& app) {
     double low = INFINITY;
     double high = -INFINITY;
     for (const Curve& curve : app.curves) {
         low = std::min(low, std::isfinite(curve.limit) ? curve.limit : curve.shannon);
-        high = std::max(high, std::isfinite(curve.limit) ? curve.limit + 2 : curve.shannon + 2);
+        high = std::max(high, (std::isfinite(curve.limit) ? curve.limit : curve.shannon) + 8 * curve.mode.step);
         for (const Curve::Point* point : visible_points(curve)) high = std::max(high, point->eb_n0);
     }
     if (!std::isfinite(low)) return {0, 10};
-    return {std::floor(low - 0.3), std::ceil(high + 0.3)};
+    const double step = grid_step(low, high);
+    return {std::floor(low / step - 0.3) * step, std::ceil(high / step + 0.3) * step};
 }
 
 // Errors on a log scale, from 1 to lowest. Nothing is hidden: the table has the same information
@@ -169,7 +196,7 @@ static void draw_errors(App& app, const char* title, const Rate& rate, int decad
     const ImVec2 space = ImGui::GetContentRegionAvail();
     ImGui::InvisibleButton("graph", ImVec2(std::max(space.x, 1.0f), std::max(space.y, 1.0f)));
     const ImVec2 min(corner.x + 46, corner.y + 4);
-    const ImVec2 max(corner.x + std::max(space.x - 8, 60.0f), corner.y + std::max(space.y - 36, 20.0f));
+    const ImVec2 max(corner.x + std::max(space.x - 16, 60.0f), corner.y + std::max(space.y - 36, 20.0f));
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->AddRectFilled(min, max, BACKGROUND);
 
@@ -185,11 +212,11 @@ static void draw_errors(App& app, const char* title, const Rate& rate, int decad
         else std::snprintf(text, sizeof(text), "1e-%d", i);
         draw->AddText(ImVec2(min.x - 6 - ImGui::CalcTextSize(text).x, y - 7), LABEL, text);
     }
-    const int step = high - low > 24 ? 4 : high - low > 12 ? 2 : 1;
-    for (int db = static_cast<int>(low); db <= static_cast<int>(high); db++) {
-        if (db % step != 0) continue;
+    const double step = grid_step(low, high);
+    for (double line = std::ceil(low / step - 0.01); line * step <= high + 0.01; line++) {
+        const double db = line * step;
         draw->AddLine(ImVec2(x_of(db), min.y), ImVec2(x_of(db), max.y), GRID);
-        std::snprintf(text, sizeof(text), "%d", db);
+        std::snprintf(text, sizeof(text), "%.*f", step < 1 ? 1 : 0, db);
         draw->AddText(ImVec2(x_of(db) - ImGui::CalcTextSize(text).x / 2, max.y + 3), LABEL, text);
     }
     const char* axis = "Eb/N0 (dB): less noise to the right";
@@ -218,7 +245,8 @@ static void draw_errors(App& app, const char* title, const Rate& rate, int decad
     const bool inside = ImGui::IsItemHovered() && mouse.x >= min.x && mouse.x <= max.x;
     if (inside) {
         const double db = low + static_cast<double>((mouse.x - min.x) / (max.x - min.x)) * (high - low);
-        app.cursor = std::round(db * 4) / 4;
+        const double between = app.curves.empty() ? 1 : app.curves.back().mode.step; // the first one can have a bigger step
+        app.cursor = std::round(db / between) * between;
         hovered = true;
     }
     if (std::isfinite(app.cursor)) draw->AddLine(ImVec2(x_of(app.cursor), min.y), ImVec2(x_of(app.cursor), max.y), LABEL);
@@ -228,7 +256,7 @@ static void draw_errors(App& app, const char* title, const Rate& rate, int decad
         ImGui::Text("Eb/N0: %.2f dB", app.cursor);
         for (std::size_t i = 0; i < app.curves.size(); i++) {
             for (const Curve::Point* point : visible_points(app.curves[i])) {
-                if (std::abs(point->eb_n0 - app.cursor) > 0.01) continue;
+                if (std::abs(point->eb_n0 - app.cursor) > 0.001) continue;
                 const ImVec2 place = ImGui::GetCursorScreenPos();
                 ImGui::GetWindowDrawList()->AddLine(ImVec2(place.x, place.y + 7), ImVec2(place.x + 16, place.y + 7), app.series[i].color, 2);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22);
@@ -270,7 +298,7 @@ static void show_table(App& app) {
         if (ImGui::IsItemHovered()) app.highlighted = static_cast<int>(i);
 
         const double needed = curve.needed(0.01);
-        show_number(bits_per_symbol(curve.settings), "%.2f");
+        show_number(curve.mode.bits_per_symbol, "%.2f");
         show_number(curve.shannon, "%.2f dB");
         show_number(curve.limit, "%.2f dB");
         show_number(curve.needed(0.1), "%.2f dB");
@@ -289,14 +317,20 @@ static void show_app(App& app) {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Compare");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(150);
-    changed |= ImGui::Combo("##compare", &app.compare, "Error corrections\0LDPC types\0Modulations\0");
-    if (compare != App::Compare::Modulations) {
+    ImGui::SetNextItemWidth(190);
+    changed |= ImGui::Combo("##compare", &app.compare, "Error corrections\0LDPC types\0Modulations\0Very low rates (CV-QKD)\0");
+    const bool low_rates = compare == App::Compare::LowRates;
+    if (low_rates) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130);
+        changed |= ImGui::Combo("Block", &app.block, BLOCK_NAMES, IM_ARRAYSIZE(BLOCK_NAMES));
+    }
+    if (!low_rates && compare != App::Compare::Modulations) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(130);
         changed |= ImGui::Combo("Modulation", &app.order, ORDER_NAMES, IM_ARRAYSIZE(ORDER_NAMES));
     }
-    if (compare != App::Compare::Corrections) {
+    if (!low_rates && compare != App::Compare::Corrections) {
         // Only the LDPC codes have types
         const int first = compare == App::Compare::Types ? FIRST_LDPC : 0;
         int choice = app.fec - first;
@@ -305,7 +339,7 @@ static void show_app(App& app) {
         changed |= ImGui::Combo("Correction", &choice, FEC_NAMES + first, IM_ARRAYSIZE(FEC_NAMES) - first);
         app.fec = choice + first;
     }
-    if (compare != App::Compare::Types) {
+    if (!low_rates && compare != App::Compare::Types) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(170);
         changed |= ImGui::Combo("LDPC type", &app.ldpc, TYPE_NAMES, 3);
@@ -328,7 +362,7 @@ static void show_app(App& app) {
     const ImVec2 space = ImGui::GetContentRegionAvail();
     const ImVec2 size((space.x - ImGui::GetStyle().ItemSpacing.x) / 2, std::max(space.y - table_height, 150.0f));
     bool hovered = false;
-    const int decades = app.precision + 3; // rarer errors cannot be measured
+    const int decades = static_cast<App::Compare>(app.compare) == App::Compare::LowRates ? 3 : app.precision + 3; // rarer errors cannot be measured
     draw_errors(app, "BER: part of the bits that are wrong", [](const ErrorCount& errors) { return errors.ber(); }, decades + 2, size, hovered);
     ImGui::SameLine();
     draw_errors(app, "FER: part of the packets that are lost", [](const ErrorCount& errors) { return errors.fer(); }, decades, size, hovered);
@@ -379,6 +413,7 @@ int main() {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glfwSwapBuffers(window);
         }
+        glfwHideWindow(window); // stopping can take a few seconds
     }
 
     ImGui_ImplOpenGL3_Shutdown();

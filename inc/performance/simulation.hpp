@@ -1,8 +1,10 @@
 #pragma once
 
+#include "fec/protograph_ldpc.hpp"
 #include "link/frame_coder.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -39,13 +41,28 @@ ErrorCount count_errors(const CoderSettings& settings, double eb_n0, std::size_t
 double shannon_limit(double bits_per_symbol);
 double qam_limit(unsigned int qam_order, double bits_per_symbol); // infinity without error correction
 
+// One way of sending, with everything needed to measure it
+struct Mode {
+    unsigned int qam_order = 4;
+    double bits_per_symbol = 0;
+    double step = 0.25;           // dB between two points
+    uint64_t enough_errors = 100; // bad packets: a point stops there
+    uint64_t max_packets = 0;     // or there. More = rarer errors can be seen
+    std::function<ErrorCount(double eb_n0, uint32_t seed)> count; // sends a few packets
+};
+
+Mode link_mode(const CoderSettings& settings, uint64_t max_packets);
+
+// Very low rates, see ProtographLDPC. A packet is a whole block here. QPSK, with 1 bit on each axis
+Mode low_rate_mode(const Protograph& protograph, std::size_t copies, uint64_t max_packets);
+
 struct Curve {
     struct Point {
         double eb_n0 = 0; // dB
         ErrorCount errors;
     };
 
-    CoderSettings settings;
+    Mode mode;
     double shannon = 0; // dB
     double limit = 0;   // dB, see qam_limit()
     std::vector<Point> points; // the last ones can have no packets
@@ -61,18 +78,15 @@ struct Curve {
  */
 class Simulation {
     public:
-        // max_packets: for each point. More = rarer errors can be seen
-        Simulation(const std::vector<CoderSettings>& settings, uint64_t max_packets);
-        ~Simulation(); // stops it
+        explicit Simulation(const std::vector<Mode>& modes);
+        ~Simulation(); // stops it, after the current packets
 
         std::vector<Curve> get_curves() const; // what is known now
         bool finished() const;
     private:
         void work(uint32_t seed);
-        bool point_done(const Curve::Point& point) const;
         Curve::Point* choose_point(Curve& curve) const; // null when the curve is finished
 
-        uint64_t max_packets;
         mutable std::mutex mutex; // for everything below
         std::vector<Curve> curves;
         std::vector<double> time_used; // for each curve, in seconds

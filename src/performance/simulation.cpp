@@ -5,10 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <random>
 
-static const uint64_t ENOUGH_ERRORS = 100;  // bad packets: the point is then right within about 10 %
 static const std::size_t POINTS_AHEAD = 4;  // measured at the same time on a curve
 static const std::size_t MAX_POINTS = 100;
 
@@ -29,6 +29,12 @@ static std::size_t block_packets(const CoderSettings& settings) {
 double bits_per_symbol(const CoderSettings& settings) {
     const std::size_t bytes = block_packets(settings) * LDPC_DATA_SIZE;
     return static_cast<double>(bytes * 8) / static_cast<double>(FrameCoder(settings).count_symbols(bytes));
+}
+
+static uint64_t count_wrong_bits(const Frame& sent, const Frame& received, std::size_t start, std::size_t size) {
+    uint64_t wrong = 0;
+    for (std::size_t i = start; i < start + size; i++) wrong += static_cast<uint64_t>(std::popcount(static_cast<uint8_t>(sent[i] ^ received[i])));
+    return wrong;
 }
 
 ErrorCount count_errors(const CoderSettings& settings, double eb_n0, std::size_t blocks, uint32_t seed) {
@@ -54,14 +60,53 @@ ErrorCount count_errors(const CoderSettings& settings, double eb_n0, std::size_t
         const Frame received = coder.decode(symbols, 1, data.getsize())[0];
 
         for (std::size_t packet = 0; packet < packets; packet++) {
-            uint64_t wrong = 0;
-            for (std::size_t i = packet * LDPC_DATA_SIZE; i < (packet + 1) * LDPC_DATA_SIZE; i++) {
-                wrong += static_cast<uint64_t>(std::popcount(static_cast<uint8_t>(data[i] ^ received[i])));
-            }
+            const uint64_t wrong = count_wrong_bits(data, received, packet * LDPC_DATA_SIZE, LDPC_DATA_SIZE);
             count += {1, wrong > 0, LDPC_DATA_SIZE * 8, wrong};
         }
     }
     return count;
+}
+
+// --- Modes ---
+
+Mode link_mode(const CoderSettings& settings, uint64_t max_packets) {
+    Mode mode;
+    mode.qam_order = settings.qam_order;
+    mode.bits_per_symbol = bits_per_symbol(settings);
+    mode.step = settings.fec == FecType::None ? 0.5 : 0.25;
+    mode.max_packets = max_packets;
+    mode.count = [settings](double eb_n0, uint32_t seed) { return count_errors(settings, eb_n0, 16 / block_packets(settings), seed); };
+    return mode;
+}
+
+Mode low_rate_mode(const Protograph& protograph, std::size_t copies, uint64_t max_packets) {
+    const auto code = std::make_shared<const ProtographLDPC>(protograph, copies);
+    const double rate = static_cast<double>(code->data_bits()) / static_cast<double>(code->block_bits());
+
+    Mode mode;
+    mode.bits_per_symbol = 2 * rate;
+    mode.step = 0.05; // the curves are very steep
+    mode.enough_errors = 30;
+    mode.max_packets = max_packets;
+    mode.count = [code, rate](double eb_n0, uint32_t seed) {
+        // +1 or -1 is sent, with this noise power
+        const float noise = static_cast<float>(1 / (2 * rate * std::pow(10, eb_n0 / 10)));
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> random(0, std::sqrt(noise));
+
+        Frame data(code->data_bits() / 8);
+        for (std::size_t i = 0; i < data.getsize(); i++) data[i] = static_cast<uint8_t>(rng());
+        const Frame coded = code->encode(data);
+
+        std::vector<float> soft_bits(code->block_bits());
+        for (std::size_t i = 0; i < soft_bits.size(); i++) {
+            const float received = (coded.getbit(i / 8, i % 8) ? -1.0f : 1.0f) + random(rng);
+            soft_bits[i] = 2 * received / noise;
+        }
+        const uint64_t wrong = count_wrong_bits(data, code->decode(soft_bits), 0, data.getsize());
+        return ErrorCount{1, wrong > 0, data.getsize() * 8, wrong};
+    };
+    return mode;
 }
 
 // --- Limits ---
@@ -123,15 +168,13 @@ double Curve::needed(double fer) const {
     return std::numeric_limits<double>::quiet_NaN();
 }
 
-Simulation::Simulation(const std::vector<CoderSettings>& settings, uint64_t new_max_packets) : max_packets(new_max_packets) {
-    for (const CoderSettings& each : settings) {
-        const double bits = bits_per_symbol(each);
-        Curve curve = {each, shannon_limit(bits), qam_limit(each.qam_order, bits), {}, false};
+Simulation::Simulation(const std::vector<Mode>& modes) {
+    for (const Mode& mode : modes) {
+        Curve curve = {mode, shannon_limit(mode.bits_per_symbol), qam_limit(mode.qam_order, mode.bits_per_symbol), {}, false};
 
         // Nothing works below the limit: start there
-        const double step = each.fec == FecType::None ? 0.5 : 0.25; // dB
-        const double start = std::ceil((std::isfinite(curve.limit) ? curve.limit : curve.shannon) / step);
-        for (std::size_t i = 0; i < MAX_POINTS; i++) curve.points.push_back({(start + static_cast<double>(i)) * step, {}});
+        const double start = std::ceil((std::isfinite(curve.limit) ? curve.limit : curve.shannon) / mode.step);
+        for (std::size_t i = 0; i < MAX_POINTS; i++) curve.points.push_back({(start + static_cast<double>(i)) * mode.step, {}});
         curves.push_back(std::move(curve));
     }
     time_used.resize(curves.size());
@@ -157,16 +200,12 @@ bool Simulation::finished() const {
     return std::all_of(curves.begin(), curves.end(), [](const Curve& curve) { return curve.finished; });
 }
 
-bool Simulation::point_done(const Curve::Point& point) const {
-    return point.errors.bad_packets >= ENOUGH_ERRORS || point.errors.packets >= max_packets;
-}
-
 // The least known of the next points. The curve stops at the first point without errors
 Curve::Point* Simulation::choose_point(Curve& curve) const {
     Curve::Point* best = nullptr;
     std::size_t waiting = 0;
     for (Curve::Point& point : curve.points) {
-        if (point_done(point)) {
+        if (point.errors.bad_packets >= curve.mode.enough_errors || point.errors.packets >= curve.mode.max_packets) {
             if (point.errors.bad_packets == 0) break;
             continue;
         }
@@ -178,7 +217,7 @@ Curve::Point* Simulation::choose_point(Curve& curve) const {
 
 void Simulation::work(uint32_t seed) {
     while (true) {
-        CoderSettings settings;
+        std::function<ErrorCount(double, uint32_t)> count;
         double eb_n0 = 0;
         std::size_t curve_index = 0;
         std::size_t point_index = 0;
@@ -198,14 +237,14 @@ void Simulation::work(uint32_t seed) {
                 curve_index = i;
             }
             if (!point) return; // everything is finished
-            settings = curves[curve_index].settings;
+            count = curves[curve_index].mode.count;
             eb_n0 = point->eb_n0;
             time_used[curve_index] += 0.01; // the next worker takes another curve
             point_index = static_cast<std::size_t>(point - curves[curve_index].points.data());
         }
 
         const auto start = std::chrono::steady_clock::now();
-        const ErrorCount errors = count_errors(settings, eb_n0, 16 / block_packets(settings), seed);
+        const ErrorCount errors = count(eb_n0, seed);
         seed += 1000; // never the same noise again: there are fewer workers than that
         const double time = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
