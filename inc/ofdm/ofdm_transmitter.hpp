@@ -16,6 +16,7 @@ class OfdmTransmitter {
         // packet: from make_symbols(). Returns nothing until a block is full
         std::vector<float> send(const IQ& packet, unsigned int qam_order);
         std::vector<float> finish(); // what is left, when no other packet follows
+        double waiting_time() const; // seconds of sound ready in the next block
     private:
         using Samples = OfdmPlan::Samples;
 

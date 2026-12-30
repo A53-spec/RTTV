@@ -150,6 +150,10 @@ std::vector<float> OfdmTransmitter::send(const IQ& packet, unsigned int qam_orde
     return sound;
 }
 
+double OfdmTransmitter::waiting_time() const {
+    return plan.settings.block_time() * static_cast<double>(waiting.size()) / static_cast<double>(plan.block_order.size());
+}
+
 std::vector<float> OfdmTransmitter::finish() {
     if (waiting.empty() && samples.empty()) return {};
     if (!waiting.empty()) add_block();

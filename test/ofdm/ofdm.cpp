@@ -250,6 +250,48 @@ int main() {
     CHECK(!listening.is_receiving() && listening.get_damaged_count() == 0);
     CHECK(listening.get_training_count() >= 2 && listening.get_levels().size() == ofdm.carriers && listening.get_noise().size() == ofdm.carriers);
 
+    // TX stops in the middle of a block and starts another one, with the same settings or others
+    for (const CoderSettings& second : {with(16, FecType::Ldpc12), with(64, FecType::Ldpc12)}) {
+        for (double seconds : {1.0, 2.0, 3.0, 3.8}) {
+            Sound cut = make_sound(with(16, FecType::Ldpc12));
+            cut.resize(static_cast<std::size_t>(seconds * SOUND_RATE));
+            const Sound rest = make_sound(second);
+            cut.insert(cut.end(), rest.begin(), rest.end());
+            cut = add_noise(cut, 25);
+
+            // Every packet after the cut is received
+            OfdmReceiver receiver(ofdm);
+            std::vector<int> count(PACKETS);
+            for (std::size_t i = 0; i + 800 <= cut.size(); i += 800) {
+                for (const ReceivedPacket& packet : receiver.process({cut.begin() + static_cast<std::ptrdiff_t>(i), cut.begin() + static_cast<std::ptrdiff_t>(i + 800)})) {
+                    if (static_cast<double>(i) > (seconds + ofdm.block_time()) * SOUND_RATE && packet.intact) count[packet.header.frame_index]++;
+                }
+            }
+            CHECK(std::count(count.begin(), count.end(), 1) == PACKETS);
+        }
+    }
+
+    // The values are shown during the block, only the data after the first one
+    OfdmReceiver live(ofdm);
+    std::size_t shown = 0;
+    std::size_t before_packets = 0;
+    std::size_t live_packets = 0;
+    const Sound long_sound = make_sound(with(16, FecType::Ldpc12));
+    for (std::size_t i = 0; i + 800 <= long_sound.size(); i += 800) {
+        live_packets += live.process({long_sound.begin() + static_cast<std::ptrdiff_t>(i), long_sound.begin() + static_cast<std::ptrdiff_t>(i + 800)}).size();
+        shown += live.get_live_values().size();
+        if (live_packets == 0) before_packets = shown;
+    }
+    CHECK(live_packets == PACKETS && before_packets > 0 && shown > before_packets);
+
+    // How long the packets waiting for a full block will last
+    Transmitter waiting(Waveform::Ofdm, ofdm);
+    CHECK(waiting.waiting_time() == 0);
+    CHECK(waiting.send(make_symbols({with(16, FecType::Ldpc12), 256, 192, 0, 0}, data[0]), 16).empty());
+    CHECK(waiting.waiting_time() > 0 && waiting.waiting_time() < ofdm.block_time());
+    waiting.finish();
+    CHECK(waiting.waiting_time() == 0);
+
     if (failures == 0) std::printf("All tests passed\n");
     return failures != 0;
 }

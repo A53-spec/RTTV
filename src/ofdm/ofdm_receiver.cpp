@@ -68,7 +68,8 @@ static std::vector<float> make_interpolation() {
 }
 
 OfdmReceiver::OfdmReceiver(const OfdmSettings& settings)
-    : plan(settings), expected(settings.fft_size), smoothing(make_smoothing(plan)), interpolation(make_interpolation()) {
+    : plan(settings), expected(settings.fft_size), smoothing(make_smoothing(plan)), interpolation(make_interpolation()),
+      is_data(plan.block_order.size(), true) {
     for (std::size_t i = 0; i < settings.carriers; i++) expected[plan.bin(i)] = plan.training[i];
     inverse_fft(expected);
 
@@ -261,6 +262,7 @@ void OfdmReceiver::read_training(std::size_t start) {
     values.clear();
     weights.clear();
     errors.clear();
+    first_unreadable = 0;
 }
 
 // position: samples since the start of the training, for TX
@@ -316,16 +318,20 @@ void OfdmReceiver::read_symbol(std::size_t symbol) {
 
     // What is still wrong on the pilots is noise. 1: as much as during the training
     float error = 0;
+    float total_trust = 0;
     for (std::size_t i = 0; i < plan.settings.carriers; i++) {
         if (!plan.is_pilot[i]) continue;
         const std::complex<float> value = carriers[i] * plan.random_sign(symbol, i) * std::polar(1.0f, -angle_error - slope_error * place(i));
         error += trust[i] * std::norm(value - OfdmPlan::PILOT_LEVEL) / static_cast<float>(plan.settings.pilots);
+        total_trust += trust[i] / static_cast<float>(plan.settings.pilots);
     }
+    if (error < total_trust && first_unreadable == errors.size()) first_unreadable++;
     errors.push_back(error);
 
     for (std::size_t carrier : plan.data_carriers) {
         values.push_back(carriers[carrier] * std::polar(1.0f, -0.5f * (angle_error + slope_error * place(carrier))));
         weights.push_back(trust[carrier]);
+        if (is_data[values.size() - 1]) live_values.push_back(values.back());
     }
 
     angle_speed += 0.1f * angle_error;
@@ -371,7 +377,7 @@ std::optional<PacketHeader> OfdmReceiver::read_header_copies(std::size_t start) 
     return {};
 }
 
-std::vector<ReceivedPacket> OfdmReceiver::decode_block() const {
+std::vector<ReceivedPacket> OfdmReceiver::decode_block() {
     std::vector<ReceivedPacket> packets;
     std::size_t last_size = 0;
 
@@ -387,6 +393,8 @@ std::vector<ReceivedPacket> OfdmReceiver::decode_block() const {
         const std::size_t count = FrameCoder(header->settings).count_symbols(PACKET_DATA_SIZE);
         const std::size_t data = start + header_copies(count) * HEADER_SYMBOLS;
         if (data + count > values.size()) break;
+        if (packets.empty()) is_data.assign(values.size(), false);
+        for (std::size_t i = data; i < data + count; i++) is_data[plan.block_order[i]] = true;
         const auto first = static_cast<std::ptrdiff_t>(data);
         const auto last = static_cast<std::ptrdiff_t>(data + count);
         packets.push_back(decode_packet(*header, IQ(std::vector<std::complex<float>>(values.begin() + first, values.begin() + last)),
@@ -399,6 +407,7 @@ std::vector<ReceivedPacket> OfdmReceiver::decode_block() const {
 
 std::vector<ReceivedPacket> OfdmReceiver::process(const std::vector<float>& sound) {
     filter_sound(sound);
+    live_values.clear();
     std::vector<ReceivedPacket> packets;
 
     while (following || find_training()) {
@@ -413,7 +422,11 @@ std::vector<ReceivedPacket> OfdmReceiver::process(const std::vector<float>& soun
 
         // Nothing: it was perhaps not a training. Search again just after it
         damaged_count += found.empty();
-        next = found.empty() ? static_cast<std::size_t>(block_start) + expected.size() : next_symbol_end() - plan.symbol;
+        const std::size_t end = next_symbol_end() - plan.symbol;
+        next = found.empty() ? static_cast<std::size_t>(block_start) + expected.size() : end;
+
+        // TX was perhaps stopped, and started another block in the middle of this one
+        if (!found.empty() && first_unreadable < errors.size()) next = end - (errors.size() - first_unreadable + 1) * plan.symbol;
     }
 
     // Forget the samples already used

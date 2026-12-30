@@ -54,6 +54,7 @@ class VideoEncoder {
         void finish();            // no more pictures
         std::vector<Bytes> read(); // the compressed pictures that are ready
 
+        void work() { process.flush(); } // give it the pictures that are waiting
         bool busy() const;        // it still has pictures to read
         bool finished() const { return process.finished(); }
     private:

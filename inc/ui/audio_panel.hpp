@@ -25,6 +25,7 @@ class AudioPanel {
         std::size_t signal_missing() const;
         std::size_t signal_waiting() const; // samples given and not heard yet
         void add_signal(const std::vector<float>& samples);
+        void clear_signal(); // forget what is waiting, the speaker stays on
 
         // Microphone
         void set_listening(bool on);

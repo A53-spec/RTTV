@@ -15,6 +15,9 @@ class VideoSender {
         // Throws std::runtime_error if ffmpeg is not installed
         explicit VideoSender(const std::string& filename);
 
+        // Prepares the next pictures. Call it at every refresh: a slow link has few packets
+        void work();
+
         // speed: what the link can send, in kbit/s. The video uses a bit less.
         // Without data ready, the packet is empty. With repeat, the video starts again at its end
         Frame next_packet(std::size_t frame_size, double speed, bool repeat);
@@ -28,6 +31,7 @@ class VideoSender {
         int rate = VIDEO_RATE;
         std::unique_ptr<VideoSource> source;
         std::unique_ptr<VideoEncoder> encoder;
+        std::deque<Image> prepared; // read from the source, not encoded yet
         VideoPacker packer;
         std::optional<Image> picture;
         double time = 0;

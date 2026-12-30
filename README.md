@@ -77,7 +77,7 @@ guess them:
 
 OFDM sends the packets in blocks of about 4 seconds (8 with 1.5 Hz), mixed together: a short noise damages
 all of them a little, and the error correction repairs them. So RX shows nothing before the end of the first
-block, and a video is about 10 seconds late. Always use an error correction with 256-QAM and above.
+block, and a video is about 11 seconds late. Always use an error correction with 256-QAM and above.
 
 When the image does not arrive, look at the **Channel** tab of RX: it shows the signal and the noise received
 on each carrier. Move the center to where the signal is the highest above the noise. In a room, start with

@@ -22,6 +22,9 @@ class OfdmReceiver {
         const std::vector<float>& get_noise() const { return noise_levels; }
         std::size_t get_training_count() const { return training_count; }
 
+        // Data values read by the last process(), before the end of their block
+        const std::vector<std::complex<float>>& get_live_values() const { return live_values; }
+
         std::size_t get_damaged_count() const { return damaged_count; } // blocks without any packet found
         bool is_receiving() const { return following; }                 // in the middle of a block
     private:
@@ -42,7 +45,7 @@ class OfdmReceiver {
         void read_symbol(std::size_t symbol);
         void reorder_block();
         std::optional<PacketHeader> read_header_copies(std::size_t start) const;
-        std::vector<ReceivedPacket> decode_block() const;
+        std::vector<ReceivedPacket> decode_block();
 
         OfdmPlan plan;
         Samples expected;                 // samples of the training, energy of 1
@@ -70,6 +73,9 @@ class OfdmReceiver {
         std::vector<std::complex<float>> values;
         std::vector<float> weights;
         std::vector<float> errors;        // of the pilots, for each OFDM symbol
+        std::size_t first_unreadable = 0; // first OFDM symbol where the noise hides the pilots
+        std::vector<std::complex<float>> live_values;
+        std::vector<bool> is_data;        // places in the last block that were not headers or padding
 
         std::size_t training_count = 0;
         std::size_t damaged_count = 0;

@@ -37,7 +37,10 @@ static Result send(double speed, int lost_every, double max_time, bool repeat) {
         const double step = 192 * 8 / (speed * 1000);
         now += step;
         if (!sending) after += step;
-        std::this_thread::sleep_for(std::chrono::duration<double>(step / 4));
+        for (int i = 0; i < 8; i++) { // several refreshes between two packets
+            std::this_thread::sleep_for(std::chrono::duration<double>(step / 32));
+            sender.work();
+        }
 
         if (sending) {
             static uint16_t index = 65000; // goes back to 0 during the test
@@ -83,8 +86,8 @@ int main() {
     CHECK(all.seconds > 3 && all.seconds < 8);
 
     // Lost packets: the video stops for a moment, then continues
-    const Result lossy = send(26, 20, 100, false);
-    CHECK(lossy.pictures >= 5 && lossy.pictures < 39);
+    const Result lossy = send(26, 20, 16, true);
+    CHECK(lossy.pictures >= 16 && lossy.pictures < 140);
 
     // Starts again at the end
     const Result twice = send(40, 0, 9, true);
@@ -93,6 +96,10 @@ int main() {
     // Slow link: 5 pictures per second
     const Result slow = send(7, 0, 100, false);
     CHECK(slow.pictures >= 14 && slow.pictures <= 20);
+
+    // Very slow link, with a packet every half second: 2 pictures per second must still arrive
+    const Result slowest = send(3, 0, 16, true);
+    CHECK(slowest.pictures >= 26 && slowest.pictures <= 34);
 
     std::remove(FILE_NAME.c_str());
     CHECK(save_png(*first, "video_link_test.png").has_value());

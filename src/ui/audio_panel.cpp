@@ -82,6 +82,8 @@ void AudioPanel::add_signal(const std::vector<float>& samples) {
     signal.insert(signal.end(), samples.begin(), samples.end());
 }
 
+void AudioPanel::clear_signal() { signal.clear(); }
+
 // --- Microphone ---
 
 void AudioPanel::set_listening(bool on) {

@@ -109,7 +109,8 @@ struct App {
     std::optional<VideoSender> video;
     uint16_t video_index = 0; // number of the next packet
     double next_video_packet = 0;  // time, in seconds
-    std::size_t waiting = 0;       // packets given to the transmitter and not in the sound yet
+    double packet_length = 0;      // seconds, of the last packet sent
+    double block_length = 0;       // seconds, 0 without OFDM
     std::vector<float> tx_sound;   // not shown yet
     double last_update = 0;        // time, in seconds
     std::size_t position = 0; // next frame to send
@@ -149,6 +150,7 @@ struct App {
     // Called at every refresh
     void update() {
         if (audio.is_playing_signal()) {
+            if (video) video->work();
             send_frames();
             show_tx_sound();
             if (!sending) {
@@ -158,7 +160,6 @@ struct App {
         } else {
             sending = false; // the speaker was stopped or unplugged
             transmitter.finish();
-            waiting = 0;
             tx_sound.clear();
         }
         last_update = glfwGetTime();
@@ -235,13 +236,22 @@ struct App {
     }
 
     // Show the signal of the new image or settings, even when nothing is sent
-    void refresh_tx() {
+    void refresh_tx() { refresh_tx(transmitter.get_waveform()); }
+
+    void refresh_tx(Waveform waveform) {
+        if (sending) {
+            // Use the new settings now, not after the sound already prepared
+            go_back();
+            audio.clear_signal();
+        }
+        transmitter = Transmitter(waveform, ofdm);
         tx_modulation = QAM(settings.qam_order);
-        tx.clear_plots();
+        tx.points.clear();
         tx_sound.clear();
         if (sending) return; // the next packets will be shown
 
-        Transmitter preview(transmitter.get_waveform(), ofdm);
+        tx.clear_plots();
+        Transmitter preview(waveform, ofdm);
         const std::size_t count = std::min(PREVIEW_FRAMES, frames.size());
         for (std::size_t i = 0; i < count; i++) make_sound(frames[i * frames.size() / count], 0, preview); // from the whole image
         tx.add_sound(tx_sound);
@@ -249,18 +259,11 @@ struct App {
         tx_sound.clear();
     }
 
-    void set_waveform(Waveform waveform) {
-        const std::vector<float> end = transmitter.finish();
-        if (audio.is_playing_signal()) audio.add_signal(end);
-        transmitter = Transmitter(waveform, ofdm);
-        waiting = 0;
-        refresh_tx();
-    }
-
     void set_ofdm(const OfdmSettings& new_settings) {
         ofdm = new_settings;
         ofdm_receiver = OfdmReceiver(ofdm);
-        set_waveform(transmitter.get_waveform());
+        rx.points.clear();
+        refresh_tx();
     }
 
     void start_sending() {
@@ -274,12 +277,19 @@ struct App {
 
     // The sound stops immediately. The packets that were not completely heard are sent again later
     void pause() {
-        const double block = transmitter.get_waveform() == Waveform::Ofdm ? ofdm.block_time() : 0;
-        const double lost = static_cast<double>(audio.signal_waiting()) / SOUND_RATE + block;
-        position -= std::min(position, waiting + static_cast<std::size_t>(lost / tx_packet_time()) + 1);
+        go_back();
         audio.stop_signal();
         sending = false;
     }
+
+    // To the first packet that was not completely heard. OFDM needs the whole block
+    void go_back() {
+        if (packet_length == 0) return; // nothing was sent
+        position -= std::min(position, static_cast<std::size_t>((ready_time() + block_length) / packet_length) + 1);
+    }
+
+    // Seconds of sound prepared and not heard yet
+    double ready_time() const { return static_cast<double>(audio.signal_waiting()) / SOUND_RATE + transmitter.waiting_time(); }
 
     void restart() {
         position = 0;
@@ -289,10 +299,7 @@ struct App {
     // The speaker gives the pace. OFDM needs all the packets of a block before the last one is heard
     void send_frames() {
         const double ahead = transmitter.get_waveform() == Waveform::Ofdm ? ofdm.block_time() + 0.5 : 0;
-        auto needed = [&] {
-            const double ready = static_cast<double>(audio.signal_waiting()) / SOUND_RATE + static_cast<double>(waiting) * tx_packet_time();
-            return ahead > 0 ? ready < ahead : audio.signal_missing() > 0;
-        };
+        auto needed = [&] { return ahead > 0 ? ready_time() < ahead : audio.signal_missing() > 0; };
 
         if (!video) {
             while (sending && needed()) send_frame();
@@ -311,6 +318,9 @@ struct App {
     }
 
     void send_frame() {
+        packet_length = tx_packet_time();
+        block_length = transmitter.get_waveform() == Waveform::Ofdm ? ofdm.block_time() : 0;
+
         if (video) {
             const Frame data = video->next_packet(FRAME_SIZE, tx_speed(), repeat);
             audio.add_signal(make_sound(data, video_index++, transmitter));
@@ -338,7 +348,6 @@ struct App {
 
         tx.add_points(symbols.slice(HEADER_SYMBOLS, symbols.getsize() - HEADER_SYMBOLS));
         tx_sound.insert(tx_sound.end(), sound.begin(), sound.end());
-        waiting = sound.empty() ? waiting + 1 : 0;
         return sound;
     }
 
@@ -450,7 +459,9 @@ struct App {
     void receive() {
         rx.add_sound(audio.get_heard());
         receive(receiver.process(audio.get_heard()), Waveform::SingleCarrier);
-        receive(ofdm_receiver.process(audio.get_heard()), Waveform::Ofdm);
+        const std::vector<ReceivedPacket> packets_found = ofdm_receiver.process(audio.get_heard());
+        rx.add_points(IQ(ofdm_receiver.get_live_values())); // do not wait for the end of the block
+        receive(packets_found, Waveform::Ofdm);
         if (ofdm_receiver.get_damaged_count() > damaged_blocks) last_damaged = glfwGetTime();
         damaged_blocks = ofdm_receiver.get_damaged_count();
 
@@ -459,6 +470,7 @@ struct App {
 
     void receive(const std::vector<ReceivedPacket>& received, Waveform waveform) {
         const double now = glfwGetTime(); // the same for all: see rx_speed()
+        bool show_points = waveform == Waveform::SingleCarrier; // OFDM: already shown, see receive()
         for (const ReceivedPacket& packet : received) {
             const PacketHeader& header = packet.header;
             if (header.width == 0 || header.height == 0 || header.width > MAX_IMAGE_SIDE || header.height > MAX_IMAGE_SIDE) continue;
@@ -466,6 +478,7 @@ struct App {
             if (header.settings.qam_order != rx_modulation.get_order()) {
                 rx_modulation = QAM(header.settings.qam_order);
                 rx.points.clear();
+                show_points = true;
             }
             last_header = header;
             last_waveform = waveform;
@@ -474,7 +487,7 @@ struct App {
             } else {
                 receive_image(packet);
             }
-            rx.add_points(packet.symbols);
+            if (show_points) rx.add_points(packet.symbols);
             quality = packet.quality;
             last_packet = now;
             packets++;
@@ -546,7 +559,7 @@ static void show_tx_controls(App& app) {
         app.settings.interleaver = static_cast<InterleaverType>(interleaver);
         app.refresh_tx();
     }
-    if (new_waveform) app.set_waveform(static_cast<Waveform>(waveform));
+    if (new_waveform) app.refresh_tx(static_cast<Waveform>(waveform));
 
     app.audio.show_speaker();
 
